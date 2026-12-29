@@ -24,7 +24,7 @@ async function setup(t, options = {}) {
   const register = (overrides = {}, extra = {}) => {
     const config = { ...overrides, immich: { url: immich.url, apiKey: API_KEY, source: "album", album: "Family", ...overrides.immich } };
     global.config = { modules: [{ module: "clock" }, { module: helper.name, config }] };
-    return helper.socketNotificationReceived("IMMICH_TILES_REGISTER", { clientId: "display-1", instance: 0, ...extra });
+    return helper.socketNotificationReceived("IMMICH_TILES_REGISTER", { clientId: 1, instance: 0, ...extra });
   };
   return { immich, app, helper, register };
 }
@@ -119,7 +119,7 @@ test("settings sent by a browser are ignored", async (t) => {
 test("a secret can't be read back through the message fields", async (t) => {
   // MagicMirror has replaced **SECRET_IMMICH_KEY** with the key by this point.
   const { helper, immich, register } = await setup(t);
-  for (const extra of [{ clientId: API_KEY }, { clientId: `display-${"k".repeat(43)}` }, { clientId: { a: API_KEY } }, { clientId: ["display-1"] }, { instance: API_KEY }, { instance: 7 }, { instance: "length" }]) {
+  for (const extra of [{ clientId: API_KEY }, { clientId: "12345678" }, { clientId: { a: API_KEY } }, { clientId: [1] }, { instance: API_KEY }, { instance: 7 }, { instance: "length" }]) {
     await register({}, extra);
   }
   assert.equal(helper.sent.length, 0);
@@ -143,7 +143,7 @@ test("each copy of the module gets its own settings", async (t) => {
   global.config = { modules: [entry(3), entry(9, { disabled: true }), { module: "clock" }, entry(5)] };
   for (const [instance, count] of [[0, 3], [1, 5]]) {
     helper.sent.length = 0;
-    await helper.socketNotificationReceived("IMMICH_TILES_REGISTER", { clientId: "display-1", instance });
+    await helper.socketNotificationReceived("IMMICH_TILES_REGISTER", { clientId: 1, instance });
     assert.equal(images(helper).length, count);
   }
 });

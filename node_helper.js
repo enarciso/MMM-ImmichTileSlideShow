@@ -18,8 +18,6 @@ const { normalize } = require("./configSchema.js");
 const { ImmichClient, registerMediaRoutes } = require("./immichApi.js");
 
 const LOG_PREFIX = "MMM-ImmichTileSlideShow :: helper :: ";
-// Strict, because it is sent back; see socketNotificationReceived().
-const CLIENT_ID_RE = /^display-[a-z0-9]{1,8}$/;
 
 /**
  * @typedef {Object} TileImage
@@ -55,9 +53,10 @@ module.exports = NodeHelper.create({
     if (notification !== "IMMICH_TILES_REGISTER" || !payload) return;
     // Any device that can open the mirror can send this, and MagicMirror fills
     // in **SECRET_...** placeholders before it gets here. So take no settings
-    // from it, and send nothing back that could turn out to be a secret.
+    // from it, and send nothing back but a number: placeholders are only filled
+    // in inside text, so a number can't turn out to be a secret.
     const { clientId, instance, refresh } = payload;
-    if (typeof clientId !== "string" || !CLIENT_ID_RE.test(clientId) || !Number.isInteger(instance)) return;
+    if (!Number.isSafeInteger(clientId) || !Number.isInteger(instance)) return;
     const config = configuredInstance(this.name, instance);
     if (!config) return;
 

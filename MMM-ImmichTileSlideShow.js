@@ -143,7 +143,7 @@ Module.register("MMM-ImmichTileSlideShow", {
     this._fitPlan = null;
     // MagicMirror broadcasts helper messages to every open display and every
     // instance of the module. This tells ours apart.
-    this._clientId = `display-${Math.random().toString(36).slice(2, 10)}`;
+    this._clientId = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
 
     this.log("started with config", { ...this.cfg, immich: undefined });
 
