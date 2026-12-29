@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>MMM-ImmichTileSlideShow demo</title>
+<link rel="stylesheet" href="/css/MMM-ImmichTileSlideShow.css">
+<style>
+  /* The parts of MagicMirror's main.css that matter here. */
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden; font-family: "Roboto Condensed", "Helvetica Neue", sans-serif; }
+  .region { position: absolute; }
+  .region.fullscreen, .region.fullscreen .container { inset: 0; height: 100%; }
+  .region.top.left { top: 48px; left: 56px; text-shadow: 0 2px 14px rgba(0, 0, 0, .6); }
+  .clock { font-size: 88px; font-weight: 300; line-height: 1; }
+  .date { font-size: 26px; color: #ddd; margin-bottom: 6px; }
+</style>
+<div class="region fullscreen below"><div class="container"></div></div>
+<div class="region top left" id="clock" hidden><div class="date">Thursday, 1 January 2026</div><div class="clock">10:24</div></div>
+<script>
+  // Just enough of MagicMirror's browser side.
+  const params = new URLSearchParams(location.search);
+  document.getElementById("clock").hidden = !params.has("clock");
+  window.config = {};
+  window.Log = console;
+  let definition;
+  window.Module = { register: (name, def) => { definition = def; } };
+</script>
+<script src="/configSchema.js"></script>
+<script src="/MMM-ImmichTileSlideShow.js"></script>
+<script>
+  (async () => {
+    const immich = await (await fetch("/immich.json")).json();
+    const custom = JSON.parse(params.get("config") || "{}");
+    const demo = Object.create(definition);
+    const listeners = {};
+    Object.assign(demo, {
+      name: "MMM-ImmichTileSlideShow",
+      identifier: "module_0_MMM-ImmichTileSlideShow",
+      data: {},
+      config: { ...definition.defaults, fitToScreen: true, interval: 4000, ...custom, immich: { ...immich, ...custom.immich } },
+      file: (f) => `/${f}`,
+      translate: () => "Immich Tiles",
+      socket: () => ({ socket: { on: (event, fn) => { listeners[event] = fn; } } }),
+      sendSocketNotification: (notification, payload) => fetch("/send", { method: "POST", body: JSON.stringify({ notification, payload }) })
+    });
+    window.demo = demo;
+    const events = new EventSource("/events");
+    let started = false;
+    events.onerror = () => started && listeners.disconnect && listeners.disconnect();
+    events.onopen = () => {
+      if (started) listeners.connect && listeners.connect();
+      else demo.start();
+      started = true;
+    };
+    events.onmessage = (e) => {
+      const { notification, payload } = JSON.parse(e.data);
+      demo.socketNotificationReceived(notification, payload);
+    };
+  })();
+</script>

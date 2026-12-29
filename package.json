@@ -1,36 +1,41 @@
 {
   "name": "mmm-immichtileslideshow",
-  "version": "2.1.1",
-  "description": "MagicMirror² module: tile-based slideshow fed by Immich or local placeholders.",
-  "author": "Your Name <you@example.com>",
+  "version": "2.3.0",
+  "description": "MagicMirror² module that shows Immich photos and videos as a mosaic, a grid or a picture frame.",
+  "author": "Eugene Narciso (https://github.com/enarciso)",
   "license": "MIT",
+  "type": "commonjs",
   "main": "MMM-ImmichTileSlideShow.js",
   "keywords": [
-    "magicmirror",
+    "MagicMirror",
     "magicmirror-module",
     "immich",
     "slideshow",
     "photos",
-    "gallery",
+    "videos",
     "mosaic",
-    "tiles",
-    "background",
-    "wallpaper"
+    "picture-frame",
+    "raspberry-pi"
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/enarciso/MMM-ImmichTileSlideShow.git"
+    "url": "git+https://github.com/enarciso/MMM-ImmichTileSlideShow.git"
   },
   "bugs": {
     "url": "https://github.com/enarciso/MMM-ImmichTileSlideShow/issues"
   },
   "homepage": "https://github.com/enarciso/MMM-ImmichTileSlideShow#readme",
-  "scripts": {
-    "lint": "eslint . || true",
-    "postinstall": "echo 'MMM-ImmichTileSlideShow ready'"
+  "engines": {
+    "node": ">=18"
   },
-  "dependencies": {
-    "axios": "^1.6.0",
-    "http-proxy-middleware": "^3.0.0"
+  "scripts": {
+    "demo": "node demo/server.js",
+    "lint": "eslint",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1"
   }
 }

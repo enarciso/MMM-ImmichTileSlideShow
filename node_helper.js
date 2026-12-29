@@ -1,200 +1,242 @@
-// modules/MMM-ImmichTileSlideShow/node_helper.js
-/*
- * MagicMirror² Node Helper: MMM-ImmichTileSlideShow
- * Provides image lists to the frontend. Defaults to placeholder images
- * so the module renders without any external configuration.
+/* MMM-ImmichTileSlideShow :: node_helper.js
  *
- * Immich integration implemented with version negotiation and proxying.
+ * Runs inside MagicMirror². Loads the photo list from Immich when a display
+ * registers, and sends it to that display.
+ *
+ * Messages from the browser:
+ *   IMMICH_TILES_REGISTER  { clientId, config, refresh }
+ * Messages to the browser (all carry the clientId they are meant for, because
+ * MagicMirror broadcasts to every open display and every module instance):
+ *   IMMICH_TILES_DATA      { images, error }     replaces what is shown
+ *   IMMICH_TILES_APPEND    { images, shuffle }   a further page of the same load
+ *   IMMICH_TILES_REFRESH   { images, shuffle }   the full, current list
  */
 
-/* eslint-disable no-undef */
 const NodeHelper = require("node_helper");
 const Log = require("logger");
-const path = require("path");
-const fs = require("fs");
+const { ImmichClient, registerMediaRoutes } = require("./immichApi.js");
 
 const LOG_PREFIX = "MMM-ImmichTileSlideShow :: helper :: ";
 
-function dlog(ctx, ...args) {
-  if (ctx && ctx.config && ctx.config.debug) {
-    Log.info(LOG_PREFIX + "[debug]", ...args);
-  } else {
-    Log.debug(LOG_PREFIX, ...args);
-  }
-}
-
 /**
  * @typedef {Object} TileImage
+ * @property {"image"|"video"} kind
  * @property {string} src
- * @property {string} [title]
- * @property {"image"|"video"} [kind]
- * @property {string} [posterSrc]
- * @property {string} [takenAt]
- * @property {string} [albumName]
- * @property {number} [w]
- * @property {number} [h]
+ * @property {string} [posterSrc] still frame, videos only
+ * @property {string} title
+ * @property {string|null} takenAt local time where the photo was taken, written as UTC
+ * @property {string|null} albumName
+ * @property {number|null} w
+ * @property {number|null} h
  */
 
 module.exports = NodeHelper.create({
   requiresVersion: "2.1.0",
+  retryDelaysMs: [15000, 30000, 60000, 120000, 300000],
 
   start() {
-    this.config = null;
-    Log.info(LOG_PREFIX + "started");
-    try {
-      // Ensure a PNG screenshot exists for README reference (generated locally)
-      const out = path.join(__dirname, 'public', 'screenshot.png');
-      const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2YbXkAAAAASUVORK5CYII='; // 1x1 black PNG
-      fs.writeFileSync(out, Buffer.from(b64, 'base64'));
-    } catch (e) {
-      Log.warn(LOG_PREFIX + 'Could not (re)generate screenshot.png: ' + e.message);
-    }
+    /** @type {Map<string, ImmichClient>} */
+    this.clients = new Map();
+    /** Current load per display, so a newer one replaces it. */
+    this.jobs = new Map();
+    registerMediaRoutes(this.expressApp, this.clients);
+    Log.info(`${LOG_PREFIX}started`);
   },
 
-  /**
-   * Handle socket notifications from the front-end
-   * @param {string} notification
-   * @param {any} payload
-   */
+  stop() {
+    for (const job of this.jobs.values()) clearTimeout(job.timer);
+    this.jobs.clear();
+  },
+
   socketNotificationReceived(notification, payload) {
-    if (notification === "IMMICH_TILES_REGISTER") {
-      // The frontend sends an already-normalized v2 config (configSchema.js),
-      // so no defaulting or legacy handling is needed here.
-      this.config = payload && payload.config ? payload.config : {};
-      Log.info(LOG_PREFIX + "register received");
-      const immichCfg = activeImmich(this.config) || {};
-      dlog(this, "incoming config", {
-        source: immichCfg.source,
-        url: immichCfg.url,
-        hasApiKey: !!immichCfg.apiKey,
-        timeout: immichCfg.timeout,
-        albumNames: immichCfg.albumNames,
-        albumIds: immichCfg.albumIds,
-        size: immichCfg.size
-      });
-      if (activeImmich(this.config)) {
-        _loadFromImmichImpl(this).catch((e) => {
-          Log.error(LOG_PREFIX + "Immich load failed: " + e.message);
-          this._sendInitialImages();
-        });
-      } else {
-        this._sendInitialImages();
-      }
+    if (notification !== "IMMICH_TILES_REGISTER" || !payload || !payload.config) return;
+    // The frontend sends a config already normalized by configSchema.js.
+    const { clientId, config, refresh } = payload;
+    const previous = this.jobs.get(clientId);
+    if (previous) clearTimeout(previous.timer);
+
+    const server = activeImmich(config);
+    if (!server) {
+      this.jobs.delete(clientId);
+      this.sendSocketNotification("IMMICH_TILES_DATA", { clientId, images: [], error: "Add `immich: { url, apiKey }` to the module config." });
       return;
     }
-    // No periodic refresh path; refresh occurs on module restart or config changes
+    if (!isConfiguredServer(this.name, server.url)) {
+      // Any device that can open the mirror can send this message. Without
+      // this check it could point the API key at a server of its choosing.
+      Log.error(`${LOG_PREFIX}ignored a request for an Immich server that isn't in config.js`);
+      return;
+    }
+    const job = { clientId, config, server, refresh: refresh === true, attempt: 0, timer: null };
+    this.jobs.set(clientId, job);
+    return this.runJob(job);
   },
 
-  /**
-   * Send a starting set of images. If Immich config is present, this is
-   * where Immich fetch would be initiated. For now, send placeholders.
-   */
-  _sendInitialImages() {
-    /** @type {TileImage[]} */
-    let images = [];
-
-    if (activeImmich(this.config)) Log.info(LOG_PREFIX + "Immich config detected — falling back to placeholders.");
-
-    const layout = (this.config && this.config.layout) || {};
-    const count = Math.max(12, (layout.rows || 2) * (layout.cols || 3) * 3);
-    const base = `/${this.name}/placeholder.svg`;
-    for (let i = 0; i < count; i++) {
-      images.push({ src: base, title: `Tile ${i + 1}`, kind: 'image' });
+  /** Load, and keep trying: after a power cut the mirror is often up before Immich. */
+  async runJob(job) {
+    const isCurrent = () => this.jobs.get(job.clientId) === job;
+    const send = (notification, payload) => {
+      if (isCurrent()) this.sendSocketNotification(notification, { clientId: job.clientId, ...payload });
+    };
+    try {
+      await loadAssets(this.clients, job, send);
+      if (isCurrent()) this.jobs.delete(job.clientId);
+    } catch (e) {
+      if (!isCurrent()) return;
+      const delay = this.retryDelaysMs[Math.min(job.attempt, this.retryDelaysMs.length - 1)];
+      job.attempt++;
+      Log.error(`${LOG_PREFIX}${e.message}. Trying again in ${Math.round(delay / 1000)} s.`);
+      // A display that already shows photos keeps them.
+      if (!job.refresh && !job.delivered) send("IMMICH_TILES_DATA", { images: [], error: e.message });
+      // Pages already delivered must not be replaced by a fresh first page.
+      if (job.delivered) job.refresh = true;
+      job.timer = setTimeout(() => this.runJob(job), delay);
     }
-
-    this.sendSocketNotification("IMMICH_TILES_DATA", { images });
   }
 });
 
-// ------- Immich integration helpers -------
-
-/**
- * Return the active Immich server entry from a normalized v2 config,
- * or null when no usable server is configured.
- * @param {object} moduleConfig normalized config
- * @returns {object|null}
- */
-function activeImmich(moduleConfig) {
-  const list = moduleConfig && Array.isArray(moduleConfig.immich) ? moduleConfig.immich : [];
-  if (!list.length) return null;
-  const idx = Number(moduleConfig.activeImmich) || 0;
-  const entry = list[idx] || list[0];
+/** The selected Immich server from a normalized config, or null when unusable. */
+function activeImmich(config) {
+  const list = Array.isArray(config.immich) ? config.immich : [];
+  const entry = list[config.activeImmich] || list[0];
   return entry && entry.url && entry.apiKey ? entry : null;
 }
 
-/**
- * Return true if filename has a valid extension.
- */
-function hasValidExt(filename, validSet) {
-  if (!filename || !filename.includes('.')) return false;
-  const ext = filename.split('.').pop().toLowerCase();
-  return validSet.has(ext);
+/** True when `url` is one that config.js gives this module. */
+function isConfiguredServer(moduleName, url) {
+  const modules = global.config && global.config.modules;
+  if (!Array.isArray(modules)) return true; // not running inside MagicMirror
+  return modules
+    .filter((m) => m.module === moduleName && m.config && m.config.immich)
+    .flatMap((m) => m.config.immich)
+    .some((entry) => entry && entry.url === url);
 }
 
-/**
- * Convert Immich asset to a tile image record.
- */
-function toTileImage(img, immichApi, isVideo) {
-  const title = (img.originalFileName || '').replace(/\.[^.]+$/, '');
-  const takenAt = (img.exifInfo && img.exifInfo.dateTimeOriginal) || img.fileCreatedAt || img.fileModifiedAt || null;
-  const albumName = img.albumName || null;
-  // Try to extract dimensions when available to avoid extra probing in the browser
-  const exif = img && img.exifInfo ? img.exifInfo : {};
-  const w = Number(
-    exif.imageWidth || exif.ImageWidth || exif.exifImageWidth || exif.PixelXDimension || exif.pixelXDimension ||
-    img.width || img.w || null
-  ) || null;
-  const h = Number(
-    exif.imageHeight || exif.ImageHeight || exif.exifImageHeight || exif.PixelYDimension || exif.pixelYDimension ||
-    img.height || img.h || null
-  ) || null;
-  if (isVideo) {
-    return {
-      kind: 'video',
-      src: immichApi.getVideoLink(img.id),
-      posterSrc: immichApi.getImageLink(img.id),
-      title,
-      takenAt,
-      albumName,
-      w,
-      h
-    };
+/** Fetch what the config asks for and hand it to `send`. */
+async function loadAssets(clients, job, send) {
+  const { config, server } = job;
+  const client = new ImmichClient({ ...server, preferThumbnail: config.performance.lightweight });
+  await client.connect();
+  clients.set(client.key, client);
+
+  const seen = new Set();
+  /** Drop repeats (one photo in two albums) and unwanted files, then convert. */
+  const toTiles = (assets) => assets
+    .filter((asset) => !seen.has(asset.id) && seen.add(asset.id) && isWanted(asset, config))
+    .map((asset) => toTile(asset, client));
+
+  const shuffled = server.sort === "random";
+  let assets;
+  if (server.source === "album") {
+    const albumIds = await resolveAlbums(client, server);
+    // Without a sort that needs the whole album, show the first page right
+    // away and let the rest follow. A refresh is sent in one piece instead.
+    if (!job.refresh && (shuffled || server.sort === "none")) {
+      let total = 0;
+      for (const id of albumIds) {
+        await client.eachAlbumPage(id, (page) => {
+          const images = toTiles(page);
+          if (!images.length) return;
+          if (shuffled) shuffle(images);
+          send(job.delivered ? "IMMICH_TILES_APPEND" : "IMMICH_TILES_DATA", { images, shuffle: shuffled });
+          job.delivered = true;
+          total += images.length;
+        });
+      }
+      if (!job.delivered) send("IMMICH_TILES_DATA", { images: [], error: "The album has no photos to show." });
+      Log.info(`${LOG_PREFIX}loaded ${total} item(s) from ${albumIds.length} album(s)`);
+      return;
+    }
+    assets = [];
+    for (const id of albumIds) await client.eachAlbumPage(id, (page) => assets.push(...page));
+  } else if (server.source === "search") {
+    assets = await client.search(server.query, server.size);
+  } else if (server.source === "random") {
+    assets = await client.random(server.query, server.size);
+  } else if (server.source === "anniversary") {
+    assets = await client.anniversary(server.anniversary, server.query, server.size);
+  } else {
+    assets = await client.memories(server.days);
   }
-  return { kind: 'image', src: immichApi.getImageLink(img.id), title, takenAt, albumName, w, h };
+
+  const images = toTiles(sortAssets(assets, server));
+  Log.info(`${LOG_PREFIX}${job.refresh ? "refreshed" : "loaded"} ${images.length} item(s) from ${server.source}`);
+  if (job.refresh) send("IMMICH_TILES_REFRESH", { images, shuffle: shuffled });
+  else send("IMMICH_TILES_DATA", { images, error: images.length ? undefined : `Immich returned nothing for source "${server.source}".` });
 }
 
-/**
- * Filter a raw Immich asset list by valid extension/type and map to tile records.
- * Extracted so progressive per-page emission and the final aggregated path share logic.
- */
-function _filterAndMap(rawAssets, immichApi, context, validImageSet, validVideoSet) {
-  if (!Array.isArray(rawAssets) || rawAssets.length === 0) return [];
-  const filtered = rawAssets.filter((img) => {
-    const name = img.originalPath || img.originalFileName || '';
-    const type = (img.type || '').toString().toLowerCase();
-    const isVideoByType = type.includes('video');
-    const isImageByType = type.includes('image');
-    const okImage = hasValidExt(name, validImageSet) || isImageByType;
-    const okVideo = (context.config.videos && context.config.videos.enabled === true) && (hasValidExt(name, validVideoSet) || isVideoByType);
-    return okImage || okVideo;
-  });
-  return filtered.map((img) => {
-    const name = img.originalPath || img.originalFileName || '';
-    const type = (img.type || '').toString().toLowerCase();
-    const isVideo = type.includes('video') || (!type && hasValidExt(name, validVideoSet));
-    return toTileImage(img, immichApi, isVideo);
-  });
+/** Turn the configured album names and IDs into IDs. */
+async function resolveAlbums(client, server) {
+  const ids = [...server.albumIds];
+  if (server.albumNames.length) {
+    const albums = await client.listAlbums();
+    for (const name of server.albumNames) {
+      const matches = albums.filter((a) => a.name === name);
+      if (matches.length) ids.push(...matches.map((a) => a.id));
+      else Log.error(`${LOG_PREFIX}no album named "${name}" (names are case-sensitive). Available: ${albums.map((a) => `"${a.name}"`).join(", ") || "none"}`);
+    }
+  }
+  if (!ids.length) throw new Error(server.albumNames.length ? `No Immich album named ${server.albumNames.map((n) => `"${n}"`).join(" or ")}` : "Set `album` to use source \"album\"");
+  return [...new Set(ids)];
 }
 
-/**
- * Sorting helpers
- */
-function sortByKey(list, key) {
-  return list.sort((a, b) => {
-    const av = (a[key] || '').toString();
-    const bv = (b[key] || '').toString();
-    if (av > bv) return 1; if (av < bv) return -1; return 0;
-  });
+function isVideo(asset) {
+  return asset.type === "VIDEO";
+}
+
+/** Apply `videos` and the optional extension filters. */
+function isWanted(asset, config) {
+  const video = isVideo(asset);
+  if (video ? !config.videos.enabled : asset.type !== "IMAGE") return false;
+  const allowed = video ? config.videoExtensions : config.imageExtensions;
+  if (!allowed) return true;
+  const name = asset.originalFileName || asset.originalPath || "";
+  return allowed.includes(name.slice(name.lastIndexOf(".") + 1).toLowerCase());
+}
+
+/** Displayed size, or nulls. The browser measures the photo when it's unknown. */
+function dimensions(asset) {
+  // v3+ reports the size as displayed. EXIF gives the sensor's, so a photo
+  // taken with the camera on its side needs its sides swapped.
+  if (asset.width > 0 && asset.height > 0) return { w: asset.width, h: asset.height };
+  const exif = asset.exifInfo || {};
+  const w = Number(exif.exifImageWidth) || null;
+  const h = Number(exif.exifImageHeight) || null;
+  if (!w || !h) return { w: null, h: null };
+  return Number(exif.orientation) >= 5 ? { w: h, h: w } : { w, h };
+}
+
+/** @returns {TileImage} */
+function toTile(asset, client) {
+  const video = isVideo(asset);
+  return {
+    kind: video ? "video" : "image",
+    src: video ? client.videoLink(asset.id) : client.imageLink(asset.id),
+    ...(video && { posterSrc: client.imageLink(asset.id) }),
+    title: (asset.originalFileName || "").replace(/\.[^.]+$/, ""),
+    takenAt: asset.localDateTime || asset.fileCreatedAt || null,
+    albumName: asset.albumName || null,
+    ...dimensions(asset)
+  };
+}
+
+function sortAssets(assets, { sort, sortDesc }) {
+  const keys = {
+    name: (a) => a.originalFileName,
+    created: (a) => a.fileCreatedAt,
+    modified: (a) => a.fileModifiedAt,
+    taken: (a) => a.localDateTime || a.fileCreatedAt
+  };
+  if (sort === "random") return shuffle(assets);
+  const key = keys[sort];
+  if (key) {
+    assets.sort((a, b) => {
+      const x = key(a) || "";
+      const y = key(b) || "";
+      return x < y ? -1 : Number(x > y);
+    });
+  }
+  return sortDesc ? assets.reverse() : assets;
 }
 
 function shuffle(list) {
@@ -204,182 +246,3 @@ function shuffle(list) {
   }
   return list;
 }
-
-/**
- * Fetch images from Immich and send to client
- */
-async function _loadFromImmichImpl(context) {
-  // Lazy-require the API dep only when needed
-  const immichApi = require('./immichApi.js');
-  const cfg = activeImmich(context.config);
-  if (!cfg) {
-    Log.error(LOG_PREFIX + 'No usable Immich server configured (needs `url` and `apiKey`).');
-    context._sendInitialImages();
-    return;
-  }
-  dlog(context, 'active immich server', {
-    source: cfg.source,
-    url: cfg.url,
-    timeout: cfg.timeout,
-    albumNames: cfg.albumNames,
-    albumIds: cfg.albumIds,
-    size: cfg.size
-  });
-
-  // Extension lists arrive pre-split from configSchema.normalize()
-  const validImageSet = new Set(context.config.imageExtensions || []);
-  const validVideoSet = new Set(context.config.videoExtensions || []);
-
-  // toggle immichApi debug passthrough
-  immichApi.debugOn = !!(context.config && context.config.debug);
-  // Prefer thumbnail-sized assets in lightweight mode; fallback to original
-  const perf = (context.config && context.config.performance) || {};
-  await immichApi.init({ ...cfg, preferThumbnail: !!perf.lightweight }, context.expressApp, true);
-  dlog(context, 'api level resolved', immichApi.apiLevel);
-
-  let images = [];
-  if (cfg.source === 'album') {
-    // `album` accepts IDs and names interchangeably; names resolve via /albums.
-    let albumIds = [...cfg.albumIds];
-    if (cfg.albumNames.length) {
-      const resolved = await immichApi.findAlbumIds(cfg.albumNames);
-      dlog(context, 'findAlbumIds', cfg.albumNames, '=>', resolved);
-      if (resolved && resolved.length) albumIds = albumIds.concat(resolved);
-    }
-    if (albumIds.length) {
-
-      // Progressive delivery: stream pages to the frontend as they arrive so the
-      // mirror can start rendering after the first page instead of waiting for
-      // the entire album to page in.
-      const sortMode = cfg.sort;
-      const needsFinalSort = sortMode === 'name' || sortMode === 'created' || sortMode === 'modified' || sortMode === 'taken';
-      let firstPageSent = false;
-      const appendedRaw = [];
-
-      const onPage = (items) => {
-        appendedRaw.push(...items);
-        // For sort modes that require the full pool (by name/date), defer emission
-        // until all pages are collected; emit once at the end after sort/reverse.
-        if (needsFinalSort) return;
-        const pageTiles = _filterAndMap(items, immichApi, context, validImageSet, validVideoSet);
-        if (!pageTiles.length) return;
-        if (sortMode === 'random') shuffle(pageTiles);
-        if (!firstPageSent) {
-          firstPageSent = true;
-          Log.info(LOG_PREFIX + `First page ready — sending ${pageTiles.length} tile(s) to frontend`);
-          context.sendSocketNotification('IMMICH_TILES_DATA', { images: pageTiles });
-        } else {
-          dlog(context, `appending ${pageTiles.length} tile(s) to pool`);
-          // `shuffle` asks the frontend to mix this page into the unseen part of
-          // the pool; appending at the end would replay the album page by page.
-          context.sendSocketNotification('IMMICH_TILES_APPEND', { images: pageTiles, shuffle: sortMode === 'random' });
-        }
-      };
-
-      images = await immichApi.getAlbumAssetsForAlbumIds(albumIds, { onPage });
-      dlog(context, 'album assets total', images && images.length);
-
-      if (needsFinalSort) {
-        // Single terminal emission for date/name sorts — the frontend receives
-        // one fully-sorted set (same UX as before, just after paging completes).
-        // Fall through to the shared sort/emit path below.
-      } else {
-        // Already emitted progressively; suppress the terminal emission by using
-        // the raw appended set for the tail-end no-op path.
-        return; // done — nothing more to do for progressive modes
-      }
-      // For final-sort modes, hand off to the shared path with the accumulated set.
-      images = appendedRaw;
-    } else {
-      Log.error(LOG_PREFIX + 'Album mode specified but no album found/selected.');
-      // Try to help the user by listing available albums
-      try {
-        const map = await immichApi.getAlbumNameToIdMap();
-        const list = Array.from(map.entries()).map(([name, id]) => `${name} => ${id}`);
-        if (list.length > 0) {
-          Log.info(LOG_PREFIX + `Available albums (${list.length}): ` + list.join('; '));
-          Log.info(LOG_PREFIX + 'Set `immich: { source: "album", album: "<name or id from above>" }` in your config.');
-        } else {
-          Log.warn(LOG_PREFIX + 'No albums returned by Immich API.');
-        }
-      } catch (e) {
-        Log.warn(LOG_PREFIX + 'Failed to list albums: ' + e.message);
-      }
-    }
-  } else if (cfg.source === 'search') {
-    images = await immichApi.searchAssets(cfg.query, cfg.size);
-    dlog(context, 'search assets count', images && images.length);
-  } else if (cfg.source === 'random') {
-    images = await immichApi.randomSearchAssets(cfg.size, cfg.query);
-    dlog(context, 'random assets count', images && images.length);
-  } else if (cfg.source === 'anniversary') {
-    images = await immichApi.anniversarySearchAssets(
-      cfg.anniversary.back,
-      cfg.anniversary.forward,
-      cfg.anniversary.startYear,
-      cfg.anniversary.endYear,
-      cfg.size,
-      cfg.query
-    );
-    dlog(context, 'anniversary assets count', images && images.length);
-  } else {
-    // memory lane (default)
-    images = await immichApi.getMemoryLaneAssets(cfg.days);
-    dlog(context, 'memory lane assets count', images && images.length);
-  }
-
-  // Filter by extension and kind
-  if (images && images.length) {
-    const before = images.length;
-    images = images.filter((img) => {
-      const name = img.originalPath || img.originalFileName || '';
-      const type = (img.type || '').toString().toLowerCase();
-      const isVideoByType = type.includes('video');
-      const isImageByType = type.includes('image');
-      const okImage = hasValidExt(name, validImageSet) || isImageByType;
-      const okVideo = (context.config.videos && context.config.videos.enabled === true) && (hasValidExt(name, validVideoSet) || isVideoByType);
-      return okImage || okVideo;
-    });
-    const after = images.length;
-    dlog(context, `filter by ext (${before} -> ${after})`);
-  }
-
-  // Map to tile images
-  let tiles = (images || []).map((img) => {
-    const name = img.originalPath || img.originalFileName || '';
-    const type = (img.type || '').toString().toLowerCase();
-    const isVideo = type.includes('video') || (!type && hasValidExt(name, validVideoSet));
-    return toTileImage(img, immichApi, isVideo);
-  });
-  dlog(context, 'mapped tiles', tiles && tiles.length);
-
-  // No server-side pool cap; all filtered media are returned.
-
-  // Sort
-  switch (cfg.sort) {
-    case 'name':
-      tiles = sortByKey(tiles, 'title');
-      break;
-    case 'created':
-    case 'modified':
-    case 'taken':
-      tiles = sortByKey(tiles, 'takenAt');
-      break;
-    case 'random':
-      tiles = shuffle(tiles);
-      break;
-    case 'none':
-    default:
-      // keep API order
-      break;
-  }
-  if (cfg.sortDesc === true) tiles.reverse();
-  dlog(context, 'sorted tiles', cfg.sort, 'descending?', cfg.sortDesc, 'count', tiles && tiles.length);
-
-  // Send to client
-  Log.info(LOG_PREFIX + `Loaded ${tiles.length} image(s) for source=${cfg.source}`);
-  context.sendSocketNotification('IMMICH_TILES_DATA', { images: tiles });
-}
-
-// Bind to the module object
-module.exports._loadFromImmich = _loadFromImmichImpl;

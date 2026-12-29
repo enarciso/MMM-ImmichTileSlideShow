@@ -1,0 +1,32 @@
+name: Bug report
+description: Photos don't load, the layout is wrong, or something misbehaves.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Module configuration
+      description: The module's block from config.js. **Remove your API key and server address first.**
+      render: js
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The lines containing MMM-ImmichTileSlideShow from MagicMirror²'s log. Album names may appear in them.
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: Immich 4.0.1, MagicMirror² 2.37.0, Chromium on a Raspberry Pi 4
+    validations:
+      required: true

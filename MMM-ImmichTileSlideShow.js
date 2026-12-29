@@ -1,4 +1,3 @@
-// modules/MMM-ImmichTileSlideShow/MMM-ImmichTileSlideShow.js
 /*
  * MagicMirror² Module: MMM-ImmichTileSlideShow
  * A tile-based slideshow that can pull images from Immich (via node_helper)
@@ -7,7 +6,7 @@
  * Defaults render with placeholder tiles so it works with zero config.
  */
 
-/* global Module, Log, MMMITSSConfig */
+/* global MMMITSSConfig */
 
 /**
  * @typedef {Object} TileImage
@@ -57,21 +56,20 @@ Module.register("MMM-ImmichTileSlideShow", {
     fitToScreen: "auto", // mosaic only: "auto" detects kiosk/fullscreen; true/false force it
     heightPx: 360, // inline mode only
 
-    // Media filters
-    imageExtensions: "jpg,jpeg,png,gif,webp,heic",
-    videoExtensions: "mp4,mov,m4v,webm,avi,mkv,3gp",
+    // Media filters: null allows everything, or e.g. "jpg,png"
+    imageExtensions: null,
+    videoExtensions: null,
 
     // Performance
     performance: {
       lightweight: false,
-      maxTiles: 160,
-      sizeCacheMax: 400,
-      sizeCacheTtlMinutes: 30
+      maxTiles: 160
     },
 
     // Immich: one object, or an array of servers
     immich: null,
     activeImmich: 0,
+    refreshHours: 6, // re-read Immich this often; 0 = never
 
     debug: false
   },
@@ -113,6 +111,9 @@ Module.register("MMM-ImmichTileSlideShow", {
     } catch (e) {
       this._configError = e.message;
       Log.error("MMM-ImmichTileSlideShow :: " + e.message);
+      // Without a `position` MagicMirror never calls getDom(), so a fullscreen
+      // setup has to put the message on screen itself.
+      if (!this.data.position) this._fullscreenMount().appendChild(this._buildConfigError());
       return;
     }
 
@@ -120,9 +121,12 @@ Module.register("MMM-ImmichTileSlideShow", {
     this.tileEls = [];
     this._rotationTimer = null;
     this._featuredTimer = null;
+    this._refreshTimer = null;
+    this._fillTimers = [];
     this._nextImageIndex = 0;
     this._nextVideoIndex = 0;
-    this._started = false;
+    this._tileCursor = 0;
+    this._suspended = false;
     // Video elements that are playing or have been asked to play. A Set of the
     // elements themselves (not a counter) so events can't drift it.
     this._playingVideos = new Set();
@@ -130,47 +134,61 @@ Module.register("MMM-ImmichTileSlideShow", {
     this._videoPool = [];
     this._cadenceIndex = 0;
     this._cadenceSeq = null;
-    this._sizeCache = new Map();
-    this._sizeCacheTimer = null;
     this._initialFilled = false;
     this._fitPlan = null;
+    // MagicMirror broadcasts helper messages to every open display and every
+    // instance of the module. This tells ours apart.
+    this._clientId = `${this.identifier}-${Math.random().toString(36).slice(2, 10)}`;
 
-    // Lightweight mode: no client-side behavioral changes beyond Immich asset preference.
-
-    this.log("started with config", this.cfg);
-
-    // Ask the helper for data; it should respond with IMMICH_TILES_DATA.
-    // The helper receives the already-normalized config so both sides agree.
-    this.sendSocketNotification("IMMICH_TILES_REGISTER", {
-      identifier: this.identifier,
-      config: this.cfg
-    });
+    this.log("started with config", { ...this.cfg, immich: undefined });
 
     // Create rendering root depending on mode
     if (this.cfg.fullscreen !== false) {
       this._ensureRootFullscreen();
+      // Show placeholders immediately to avoid a blank screen. Inline mode
+      // does this in getDom(), once it has tiles.
+      this._fillTilesInitial();
+      this._initialFilled = true;
     }
+    this._startRotation();
+    this._setDebugText('waiting for data');
 
-    // Show placeholders immediately to avoid a blank screen
-    if (!this.images || this.images.length === 0) {
-      // If fullscreen, tiles are already created; if inline, wait for getDom()
-      if (this._container) {
-        this._fillTilesInitial();
-        this._initialFilled = true;
-      }
-      this._startRotation();
-      this._setDebugText('waiting for data');
+    this._register(false);
+    this._watchConnection();
+    if (this.cfg.refreshHours > 0) {
+      this._refreshTimer = setInterval(() => this._register(true), this.cfg.refreshHours * 3600 * 1000);
     }
+  },
 
-    // Periodic size cache clearing to bound memory
-    const ttlMin = Number(this.cfg.performance.sizeCacheTtlMinutes) || 0;
-    if (ttlMin > 0) {
-      const periodMs = Math.max(1, ttlMin) * 60 * 1000;
-      this._sizeCacheTimer = setInterval(() => {
-        try { this._sizeCache && this._sizeCache.clear(); } catch (_) {}
-        this.log('cleared size cache');
-      }, periodMs);
-    }
+  /**
+   * Ask the helper to load photos; it answers with IMMICH_TILES_DATA, or with
+   * IMMICH_TILES_REFRESH when only checking for changes. The config is already
+   * normalized, so both sides agree on it.
+   * @param {boolean} refresh
+   */
+  _register(refresh) {
+    this.sendSocketNotification("IMMICH_TILES_REGISTER", {
+      clientId: this._clientId,
+      config: this.cfg,
+      refresh: refresh && this.images.length > 0
+    });
+  },
+
+  /**
+   * A restarted MagicMirror server doesn't know this display, and can't serve
+   * its photos until it registers again. Without this, tiles go blank until
+   * someone reloads the page.
+   */
+  _watchConnection() {
+    const io = this.socket().socket;
+    if (!io || typeof io.on !== 'function') return;
+    let dropped = false;
+    io.on('disconnect', () => { dropped = true; });
+    io.on('connect', () => {
+      if (!dropped) return;
+      dropped = false;
+      this._register(true);
+    });
   },
 
   /**
@@ -181,10 +199,7 @@ Module.register("MMM-ImmichTileSlideShow", {
     // Surface a config error on-screen — a silent mirror is the worst outcome
     // of a hard break, so make the required migration impossible to miss.
     if (this._configError) {
-      const err = document.createElement("div");
-      err.className = "immich-tiles-config-error";
-      err.innerText = this._configError;
-      return err;
+      return this._buildConfigError();
     }
     // If using fullscreen background, return an invisible stub
     if (this.cfg.fullscreen !== false) {
@@ -209,56 +224,90 @@ Module.register("MMM-ImmichTileSlideShow", {
    * @param {any} payload
    */
   socketNotificationReceived(notification, payload) {
-    if (notification === "IMMICH_TILES_DATA" && payload && Array.isArray(payload.images)) {
-      this.log("received images:", payload.images.length);
-      this.images = payload.images;
+    if (!payload || payload.clientId !== this._clientId || !Array.isArray(payload.images)) return;
+    const { images, shuffle, error } = payload;
+    this.log(notification, images.length, 'item(s)');
+
+    if (notification === "IMMICH_TILES_APPEND") {
+      // A further page of an album that is already on screen.
+      this.images.push(...images);
+      for (const m of images) {
+        if (m.kind === 'video') this._addToPool(this._videoPool, m, this._nextVideoIndex, shuffle);
+        else this._addToPool(this._imagePool, m, this._nextImageIndex, shuffle);
+      }
+    } else if (notification === "IMMICH_TILES_REFRESH" && this.images.length) {
+      // An empty answer (no memories today, say) is no reason to go blank.
+      if (images.length) this._mergeMedia(images, shuffle);
+    } else if (notification === "IMMICH_TILES_DATA" || notification === "IMMICH_TILES_REFRESH") {
+      this.images = images;
       this._splitMedia();
+      this._nextImageIndex = 0;
+      this._nextVideoIndex = 0;
       this._cadenceIndex = 0;
       this._cadenceSeq = null;
+      this._recalculateTiles();
       this._fillTilesInitial();
       this._startRotation();
-      this._started = true;
-      this._setDebugText(`media: ${this._imagePool.length} img, ${this._videoPool.length} vid`);
-      this._recalculateTiles();
       this._maybeStartScroll();
-    } else if (notification === "IMMICH_TILES_APPEND" && payload && Array.isArray(payload.images) && payload.images.length) {
-      // Progressive album loading: append subsequent pages to the existing pool
-      // without disturbing rotation or already-rendered tiles.
-      this.log("appending images:", payload.images.length);
-      if (!Array.isArray(this.images)) this.images = [];
-      this.images.push(...payload.images);
-      for (const m of payload.images) {
-        const k = (m && m.kind) || 'image';
-        if (k === 'video') this._addToPool(this._videoPool, m, this._nextVideoIndex, payload.shuffle);
-        else this._addToPool(this._imagePool, m, this._nextImageIndex, payload.shuffle);
-      }
-      this._setDebugText(`media: ${this._imagePool.length} img, ${this._videoPool.length} vid`);
     }
+    if (error) this._setStatus(error);
+    else this._setDebugText(`media: ${this._imagePool.length} img, ${this._videoPool.length} vid`);
   },
 
-  // (No active refresh request; media refresh is driven by config changes or module restarts)
+  /**
+   * Bring the pools in line with the current list from Immich without
+   * restarting the pass: photos that are still there keep their place, deleted
+   * ones drop out, and new ones are mixed in (or shown next, when sorted).
+   * @param {TileImage[]} images
+   * @param {boolean} shuffle
+   */
+  _mergeMedia(images, shuffle) {
+    const merge = (pool, cursor, incoming) => {
+      const fresh = new Map(incoming.map((m) => [m.src, m]));
+      const kept = [];
+      let next = 0;
+      pool.forEach((m, i) => {
+        if (!fresh.has(m.src)) return;
+        kept.push(fresh.get(m.src));
+        fresh.delete(m.src);
+        if (i < cursor) next++;
+      });
+      if (shuffle) for (const m of fresh.values()) this._addToPool(kept, m, next, true);
+      else kept.splice(next, 0, ...fresh.values());
+      return [kept, kept.length ? next % kept.length : 0];
+    };
+    const isVideo = (m) => m.kind === 'video';
+    [this._imagePool, this._nextImageIndex] = merge(this._imagePool, this._nextImageIndex, images.filter((m) => !isVideo(m)));
+    [this._videoPool, this._nextVideoIndex] = merge(this._videoPool, this._nextVideoIndex, images.filter(isVideo));
+    this.images = images;
+  },
 
   /**
-   * Create a tile element with inner structure.
+   * Create a tile element with inner structure. Photos and videos are added to
+   * .immich-tile-media as they are shown.
    * @returns {HTMLDivElement}
    */
   _createTile() {
     const tile = document.createElement("div");
     tile.className = "immich-tile";
-
     const media = document.createElement("div");
     media.className = "immich-tile-media";
-    // background-image for images via child .immich-tile-img
-    const img = document.createElement("div");
-    img.className = "immich-tile-img";
-    media.appendChild(img);
-    tile.appendChild(media);
-
     const caption = document.createElement("div");
     caption.className = "immich-tile-caption";
-    tile.appendChild(caption);
-
+    tile.append(media, caption);
     return tile;
+  },
+
+  /** Where fullscreen content goes. */
+  _fullscreenMount() {
+    return document.querySelector('.region.fullscreen.below .container') || document.body;
+  },
+
+  _buildConfigError() {
+    const err = document.createElement("div");
+    err.className = "immich-tiles-config-error";
+    err.textContent = this._configError;
+    return err;
   },
 
   /**
@@ -266,7 +315,7 @@ Module.register("MMM-ImmichTileSlideShow", {
    */
   _ensureRootFullscreen() {
     if (this._root) return;
-    const container = document.querySelector('.region.fullscreen.below .container') || document.body;
+    const container = this._fullscreenMount();
     this.log('mount target found?', !!container);
     if (container && container.classList) {
       container.classList.remove('hidden');
@@ -360,11 +409,11 @@ Module.register("MMM-ImmichTileSlideShow", {
     overlay.className = 'immich-tiles-overlay';
     overlay.setAttribute('aria-hidden', 'true');
     root.appendChild(overlay);
-    // Optional debug label
-    const dbg = document.createElement('div');
-    dbg.className = 'immich-tiles-debug';
-    dbg.style.cssText = 'position:absolute;left:8px;bottom:8px;color:#8bc34a;font:12px/1.2 monospace;background:rgba(0,0,0,.35);padding:4px 6px;border-radius:4px;display:none;';
-    root.appendChild(dbg);
+    // Problems, and layout details when `debug` is on
+    const status = document.createElement('div');
+    status.className = 'immich-tiles-status';
+    status.hidden = true;
+    root.appendChild(status);
 
     this._container = wrapper;
     return root;
@@ -374,52 +423,45 @@ Module.register("MMM-ImmichTileSlideShow", {
    * Populate the grid once with a staggered effect.
    */
   _fillTilesInitial() {
-    this.log('filling initial tiles, current images:', this.images && this.images.length);
-    const usePlaceholders = !this.images || this.images.length === 0;
-    const total = this.tileEls.length;
-    for (let i = 0; i < total; i++) {
-      const tile = this.tileEls[i];
-      const delay = i * (this.cfg.staggerMs || 0);
-      setTimeout(() => {
-        const img = usePlaceholders ? this._placeholderImage(i) : this._nextImageForTile(tile);
-        this.log('apply initial tile', i, 'placeholder?', usePlaceholders);
-        this._applyTile(tile, img);
-      }, delay);
-    }
-    // After initial fill, choose a few featured tiles near center and enlarge them
-    const after = (total - 1) * (this.cfg.staggerMs || 0) + 150;
-    setTimeout(() => this._applyFeaturedTiles(), after);
+    // Drop what's left of an earlier fill, or its placeholders would land on
+    // top of the photos that have arrived since.
+    this._fillTimers.forEach(clearTimeout);
+    this._fillTimers = this.tileEls.map((tile, i) => setTimeout(() => {
+      this._applyTile(tile, this.images.length ? this._nextImageForTile(tile) : this._placeholderImage(i));
+    }, i * this.cfg.staggerMs));
+    // After initial fill, choose a few featured tiles near center and enlarge
+    // them. A fitted mosaic has them in its plan from the start.
+    this._fillTimers.push(setTimeout(() => {
+      if (this._fitPlan) this._scheduleFeaturedShuffle();
+      else this._applyFeaturedTiles();
+    }, this.tileEls.length * this.cfg.staggerMs + 150));
   },
 
   /**
-   * Begin rotating a single random tile at each interval.
+   * Swap one tile at each interval.
    */
   _startRotation() {
     if (this._rotationTimer) clearInterval(this._rotationTimer);
-    this._rotationTimer = setInterval(() => {
-      if (!this.tileEls.length) return;
-      const pickIndex = () => (this.cfg.randomize
-        ? Math.floor(Math.random() * this.tileEls.length)
-        : Math.floor(Date.now() / this.cfg.interval) % this.tileEls.length);
-      let tile = null;
-      let media;
-      if (this._fitPlan) {
-        // Fitted mosaic: choose the tile first so the photo can be matched to
-        // that slot's aspect ratio.
-        tile = this.tileEls[pickIndex()];
-        media = this.images && this.images.length ? this._nextImageForTile(tile) : this._placeholderImage(0);
-        if (media && media.kind === 'video' && this.cfg.videos.enabled) {
-          tile = this._pickTileForVideo() || tile;
-        }
-      } else {
-        media = this.images && this.images.length ? this._nextImage() : this._placeholderImage(0);
-        if (media && media.kind === 'video' && this.cfg.videos.enabled) {
-          tile = this._pickTileForVideo();
-        }
-        if (!tile) tile = this.tileEls[pickIndex()];
-      }
-      this._applyTile(tile, media, true);
-    }, Math.max(1000, this.cfg.interval));
+    this._rotationTimer = setInterval(() => this._rotate(), this.cfg.interval);
+  },
+
+  _rotate() {
+    if (this._suspended || document.hidden || !this.images.length) return;
+    // Leave tiles whose photo is still loading alone. When the network or the
+    // Pi can't keep up, this slows the show down instead of piling up requests.
+    // After a minute a load counts as stuck and the tile is reused.
+    const now = Date.now();
+    const ready = this.tileEls.filter((t) => !t._loadingSince || now - t._loadingSince > 60000);
+    if (!ready.length) return;
+    let tile = ready[(this.cfg.randomize ? Math.floor(Math.random() * ready.length) : this._tileCursor++) % ready.length];
+    // The tile comes first so the photo can be matched to its shape; a video
+    // then goes to one of the tiles meant for videos.
+    const media = this._nextImageForTile(tile);
+    if (media.kind === 'video') {
+      const preferred = this._pickTileForVideo();
+      if (ready.includes(preferred)) tile = preferred;
+    }
+    this._applyTile(tile, media, true);
   },
 
   /**
@@ -506,18 +548,12 @@ Module.register("MMM-ImmichTileSlideShow", {
   },
 
   /**
-   * Aspect ratio of a media item from its metadata, falling back to the size
-   * cache populated when tiles measure loaded images.
+   * Aspect ratio of a media item. Immich supplies the size; when it doesn't,
+   * _applyTile() records it the first time the photo loads.
    * @returns {number} ratio, or 0 when unknown
    */
   _mediaRatio(media) {
-    if (!media) return 0;
-    const w = Number(media.w);
-    const h = Number(media.h);
-    if (w > 0 && h > 0) return w / h;
-    const src = (media.kind === 'video' && media.posterSrc) ? media.posterSrc : media.src;
-    if (src && this._sizeCache && this._sizeCache.has(src)) return this._sizeCache.get(src) || 0;
-    return 0;
+    return media && media.w > 0 && media.h > 0 ? media.w / media.h : 0;
   },
 
   /**
@@ -591,61 +627,68 @@ Module.register("MMM-ImmichTileSlideShow", {
   },
 
   /**
-   * Apply image and caption to a tile, with optional transition class.
+   * Show a photo or video in a tile. The new picture is fetched and decoded
+   * first, while the old one stays up, so a slow network or CPU never shows as
+   * an empty tile.
    * @param {HTMLDivElement} tile
-   * @param {TileImage} image
+   * @param {TileImage} media
    * @param {boolean} [animate]
+   * @returns {Promise<void>}
    */
-  _applyTile(tile, image, animate = false) {
-    const imgEl = tile.querySelector(".immich-tile-img");
-    const capEl = tile.querySelector(".immich-tile-caption");
-    if (!imgEl || !capEl) return;
+  async _applyTile(tile, media, animate = false) {
+    const load = Symbol('load');
+    tile._load = load;
+    tile._loadingSince = Date.now();
 
-    // Every swap retires the tile's current video, if any. A fresh element per
-    // clip means a stale event from the old one can only ever remove the old
-    // element from the playing set, never the new one.
-    this._teardownVideo(tile.querySelector("video.immich-tile-video"));
+    const img = document.createElement('img');
+    img.className = 'immich-tile-img';
+    img.alt = '';
+    img.decoding = 'async';
+    img.src = media.kind === 'video' ? media.posterSrc : media.src;
+    let ok = true;
+    try {
+      await img.decode();
+    } catch (_) {
+      ok = false;
+    }
+    // Something newer was assigned to this tile, or the tile is gone.
+    if (tile._load !== load || !this.tileEls.includes(tile)) return;
+    tile._loadingSince = 0;
+    if (!ok) {
+      this.log('could not load', img.src);
+      return;
+    }
+    if (!this._mediaRatio(media)) {
+      media.w = img.naturalWidth;
+      media.h = img.naturalHeight;
+    }
 
-    if (image.kind === 'video') {
-      // The poster always goes on the background layer: it is the whole tile
-      // when the video can't play, and the backdrop while a playing one loads.
-      imgEl.style.backgroundImage = image.posterSrc ? `url('${image.posterSrc}')` : '';
-      // Only a video that will actually play gets an element and a src.
-      // Over the cap it stays a poster, so it never downloads or buffers.
-      const cap = Number(this.cfg.videos.maxConcurrent) || 1;
-      if (this.cfg.videos.enabled && this.cfg.videos.autoplay && this._playingVideos.size < cap) {
-        this._playVideoInTile(tile, image);
-      }
+    const layers = tile.querySelector('.immich-tile-media');
+    this._teardownVideo(layers.querySelector('video'));
+    const old = Array.from(layers.children);
+    layers.appendChild(img);
+    if (animate && old.length && this.cfg.transitionMs > 0) {
+      img.classList.add('swap');
+      setTimeout(() => {
+        old.forEach((el) => el.remove());
+        img.classList.remove('swap');
+      }, this.cfg.transitionMs + 50);
     } else {
-      imgEl.style.backgroundImage = `url('${image.src}')`;
+      old.forEach((el) => el.remove());
     }
 
-    // Caption
-    if (this.cfg.captions.enabled) {
-      const text = this._buildCaption(image);
-      if (text) {
-        capEl.textContent = text;
-        capEl.style.display = "block";
-      } else {
-        capEl.textContent = "";
-        capEl.style.display = "none";
-      }
-    } else {
-      capEl.textContent = "";
-      capEl.style.display = "none";
+    // Over the cap a video stays a still frame, so it never downloads.
+    if (media.kind === 'video' && this.cfg.videos.autoplay && !this._suspended
+      && this._playingVideos.size < this.cfg.videos.maxConcurrent) {
+      this._playVideoInTile(tile, media);
     }
 
-    if (animate) {
-      tile.classList.remove("swap");
-      // force reflow to restart animation
-      // eslint-disable-next-line no-unused-expressions
-      void tile.offsetWidth;
-      tile.classList.add("swap");
-      setTimeout(() => tile.classList.remove("swap"), Math.max(200, this.cfg.transitionMs));
-    }
+    const text = this.cfg.captions.enabled ? this._buildCaption(media) : '';
+    const caption = tile.querySelector('.immich-tile-caption');
+    caption.textContent = text;
+    caption.style.display = text ? 'block' : 'none';
 
-    // Adjust mosaic spans by orientation
-    this._applyMosaicSpans(tile, image);
+    this._applySpansForRatio(tile, this._mediaRatio(media));
   },
 
   /**
@@ -672,11 +715,12 @@ Module.register("MMM-ImmichTileSlideShow", {
     vidEl.addEventListener('ended', release);
     vidEl.addEventListener('error', release);
     vidEl.src = image.src;
-    (tile.querySelector('.immich-tile-media') || tile).appendChild(vidEl);
+    tile.querySelector('.immich-tile-media').appendChild(vidEl);
     this._playingVideos.add(vidEl);
     const p = vidEl.play();
-    // Autoplay can be refused (policy, decode error); the poster stays visible.
-    if (p && typeof p.catch === 'function') p.catch(release);
+    // Autoplay can be refused (policy, unsupported codec). Remove the element
+    // so it doesn't cover the still frame underneath.
+    if (p && typeof p.catch === 'function') p.catch(() => { if (!this._suspended) this._teardownVideo(vidEl); });
   },
 
   /**
@@ -717,39 +761,62 @@ Module.register("MMM-ImmichTileSlideShow", {
   },
 
   /**
-   * Stop lifecycle hook to clear timers
+   * MagicMirror calls this when the module is hidden (page carousels, presence
+   * sensors, remote control). Stop all work until it is shown again.
+   */
+  suspend() {
+    if (!this.cfg || this._suspended) return;
+    this._suspended = true;
+    this._stopScroll();
+    for (const v of this._playingVideos) v.pause();
+    // The fullscreen root lives outside the module's own element, so
+    // MagicMirror can't hide it for us.
+    if (this._root && this.cfg.fullscreen) this._root.style.display = 'none';
+  },
+
+  resume() {
+    if (!this.cfg || !this._suspended) return;
+    this._suspended = false;
+    if (this._root) this._root.style.display = '';
+    this._recalculateTiles();
+    this._maybeStartScroll();
+    for (const v of this.tileEls.map((t) => t.querySelector('video')).filter(Boolean)) {
+      this._playingVideos.add(v);
+      v.play().catch(() => this._teardownVideo(v));
+    }
+  },
+
+  /**
+   * Clear every timer and remove everything the module added to the page.
    */
   stop() {
-    if (this._rotationTimer) clearInterval(this._rotationTimer);
-    if (this._featuredTimer) clearInterval(this._featuredTimer);
-    if (this._mmObserver) {
-      try { this._mmObserver.disconnect(); } catch (e) {}
-      this._mmObserver = null;
-    }
-    for (const v of Array.from(this._playingVideos || [])) this._teardownVideo(v);
+    if (!this.cfg) return;
+    clearInterval(this._rotationTimer);
+    clearInterval(this._featuredTimer);
+    clearInterval(this._refreshTimer);
+    clearTimeout(this._resizeDebounce);
+    this._fillTimers.forEach(clearTimeout);
+    this._stopScroll();
+    if (this._mmObserver) this._mmObserver.disconnect();
+    for (const v of Array.from(this._playingVideos)) this._teardownVideo(v);
     this._unbindResize();
-    if (this._sizeCacheTimer) { try { clearInterval(this._sizeCacheTimer); } catch (_) {} this._sizeCacheTimer = null; }
-    // Remove injected root to avoid leakage on restarts
-    try {
-      if (this._root && this._root.parentNode) {
-        this._root.parentNode.removeChild(this._root);
-      }
-    } catch (_) {}
+    if (this._root) this._root.remove();
     this._root = null;
     this._container = null;
+    this.tileEls = [];
+  },
+
+  /** Show a problem in the corner of the screen; an empty text clears it. */
+  _setStatus(text) {
+    const el = this._root && this._root.querySelector('.immich-tiles-status');
+    if (!el) return;
+    el.textContent = text ? `MMM-ImmichTileSlideShow · ${text}` : '';
+    el.hidden = !text;
   },
 
   _setDebugText(text) {
-    const el = this._root && this._root.querySelector('.immich-tiles-debug');
-    if (!el) return;
-    if (this.cfg.debug) {
-      el.textContent = `MMM-ImmichTileSlideShow · ${text}`;
-      el.style.display = 'block';
-    } else {
-      el.style.display = 'none';
-    }
-  }
-  ,
+    this._setStatus(this.cfg.debug ? text : '');
+  },
 
   /**
    * Choose a tile positioned near the center for video playback.
@@ -813,64 +880,30 @@ Module.register("MMM-ImmichTileSlideShow", {
   },
 
   /**
-   * Lightweight date formatter without external deps
+   * Format the local date a photo was taken. Immich writes that local time as
+   * if it were UTC, so it has to be read back as UTC: converting it to this
+   * display's time zone would move some photos to the day before or after.
    * @param {string} iso
    */
   _formatDate(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const options = { year: "numeric", month: "short", day: "2-digit", timeZone: "UTC" };
     try {
-      const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) return "";
-      return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "2-digit" });
+      return d.toLocaleDateString((typeof config !== "undefined" && config.locale) || undefined, options);
     } catch (_) {
-      return "";
+      return d.toLocaleDateString(undefined, options);
     }
   },
+
 
   /**
-   * Determine image orientation and set grid row/column spans accordingly.
+   * Set a tile's grid spans from the shape of what it shows.
    * @param {HTMLDivElement} tile
-   * @param {string} src
+   * @param {number} ratio width / height, 0 when unknown
    */
-  _applyMosaicSpans(tile, src) {
-    // Do not override featured tile sizing
-    if (tile && tile.dataset && tile.dataset.featured === '1') return;
-    // Accept either a full image object (with potential w/h) or a src string
-    if (typeof src !== 'string') {
-      const image = src;
-      const realSrc = (image && image.kind === 'video' && image.posterSrc) ? image.posterSrc : (image && image.src);
-      const w = image && Number(image.w);
-      const h = image && Number(image.h);
-      if (w && h && w > 0 && h > 0) {
-        const ratio = w / h;
-        if (this._sizeCache) {
-          try { this._sizeCache.set(realSrc, ratio); } catch (_) {}
-        }
-        this._applySpansForRatio(tile, ratio);
-        return;
-      }
-      src = realSrc;
-    }
-    // Use cached ratio when available to avoid image reloading
-    if (this._sizeCache && this._sizeCache.has(src)) {
-      const ratio = this._sizeCache.get(src);
-      this._applySpansForRatio(tile, ratio);
-      return;
-    }
-    const img = new Image();
-    img.onload = () => {
-      const w = img.naturalWidth || img.width;
-      const h = img.naturalHeight || img.height;
-      if (!w || !h) return;
-      const ratio = w / h;
-      if (this._sizeCache) {
-        try { this._sizeCache.set(src, ratio); } catch (_) {}
-      }
-      this._applySpansForRatio(tile, ratio);
-    };
-    img.src = src;
-  },
-
   _applySpansForRatio(tile, ratio) {
+    if (!(ratio > 0)) return;
     // Viewport-fitted mosaic owns tile geometry: the slot plan covers the grid
     // exactly, so a ratio-driven span here would break that coverage and push
     // tiles out of view. Keep the ratio for image/slot matching only.
@@ -882,6 +915,10 @@ Module.register("MMM-ImmichTileSlideShow", {
     // manual layout), keep every tile at 1×1 so a fixed cols×rows grid can't
     // develop blank cells from rows spilling into cells the auto-placer can't
     // backfill. imageFit: "cover" crops portraits/landscapes to fill the cell.
+    if (tile.dataset.featured === '1') { // keeps its 2×2 size
+      tile.dataset.ratio = String(ratio);
+      return;
+    }
     const spansEnabled = this.cfg.layout.spans === true;
     if (!spansEnabled) {
       tile.style.gridColumn = '';
@@ -891,17 +928,10 @@ Module.register("MMM-ImmichTileSlideShow", {
     }
     let colSpan = 1;
     let rowSpan = 1;
-    if (ratio >= 2.0) { // panorama
-      colSpan = 3; rowSpan = 1;
-    } else if (ratio >= 1.3) { // landscape
-      colSpan = 2; rowSpan = 1;
-    } else if (ratio <= 0.5) { // very tall
-      colSpan = 1; rowSpan = 3;
-    } else if (ratio <= 0.8) { // portrait
-      colSpan = 1; rowSpan = 2;
-    } else { // near square
-      colSpan = 1; rowSpan = 1;
-    }
+    if (ratio >= 2.0) colSpan = 3; // panorama
+    else if (ratio >= 1.3) colSpan = 2; // landscape
+    else if (ratio <= 0.5) rowSpan = 3; // very tall
+    else if (ratio <= 0.8) rowSpan = 2; // portrait
     tile.style.gridColumn = `span ${colSpan}`;
     tile.style.gridRow = `span ${rowSpan}`;
     tile.dataset.ratio = String(ratio);
@@ -941,6 +971,7 @@ Module.register("MMM-ImmichTileSlideShow", {
 
   _recalculateTiles() {
     if (!this._container) return;
+    this._scrollGrid = null;
     // Update CSS variables for layout based on container size
     this._updateLayoutVars();
     // Manual layout: honor tileCols/tileRows exactly (plus a small buffer for
@@ -966,14 +997,11 @@ Module.register("MMM-ImmichTileSlideShow", {
       const needed = this._fitPlan.slots.length;
       this._trimTileCapacity(needed);
       const added = this._ensureTileCapacity(needed);
+      const fresh = this.tileEls.slice(this.tileEls.length - added);
       this._applyFitPlanGeometry();
-      if (added > 0) {
-        for (let i = this.tileEls.length - added; i < this.tileEls.length; i++) {
-          const tile = this.tileEls[i];
-          const media = (this.images && this.images.length) ? this._nextImageForTile(tile) : this._placeholderImage(i);
-          this._applyTile(tile, media);
-        }
-      }
+      fresh.forEach((tile, i) => {
+        this._applyTile(tile, this.images.length ? this._nextImageForTile(tile) : this._placeholderImage(i));
+      });
       return;
     }
     const m = this._computeLayoutMetrics();
@@ -1019,7 +1047,8 @@ Module.register("MMM-ImmichTileSlideShow", {
   _trimTileCapacity(target) {
     while (this.tileEls.length > target) {
       const tile = this.tileEls.pop();
-      try { tile.remove(); } catch (_) { if (tile && tile.parentNode) tile.parentNode.removeChild(tile); }
+      this._teardownVideo(tile.querySelector('video'));
+      tile.remove();
     }
   },
 
@@ -1109,7 +1138,7 @@ Module.register("MMM-ImmichTileSlideShow", {
       const cols = Math.max(1, Number(this.cfg.layout.cols) || 3);
       const rows = Math.max(1, Number(this.cfg.layout.rows) || 2);
       const minGap = 8;
-      let gapPx = Math.max(minGap, Math.min(64, Math.round(w * 0.008)));
+      const gapPx = Math.max(minGap, Math.min(64, Math.round(w * 0.008)));
       const tileW = Math.max(1, Math.floor((w - (cols - 1) * gapPx) / cols));
       const rowSize = Math.max(1, Math.floor((h - (rows - 1) * gapPx) / rows));
       el.style.setProperty('--mmmitss-gap', `${gapPx}px`);
@@ -1118,8 +1147,6 @@ Module.register("MMM-ImmichTileSlideShow", {
       // Force exact grid geometry (overrides the auto-fill template)
       el.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
       el.style.gridAutoRows = `${rowSize}px`;
-      // grid + scroll is a valid combination; keep the transform hint
-      if (this.cfg.scroll.enabled) el.style.willChange = 'transform';
       return;
     }
     // Clear any inline manual-layout overrides when returning to auto layout
@@ -1160,8 +1187,6 @@ Module.register("MMM-ImmichTileSlideShow", {
       el.style.setProperty('--tile-min', `${tileMin}px`);
       el.style.setProperty('--row-size', `${rowSize}px`);
     }
-    // Ensure transform optimizations for scrolling
-    el.style.willChange = 'transform';
   },
 
   /**
@@ -1360,7 +1385,22 @@ Module.register("MMM-ImmichTileSlideShow", {
     const plan = this._fitPlan;
     if (!plan || !this._container) return;
     const { gap, cellW, cellH } = plan;
-    for (let i = 0; i < plan.slots.length && i < this.tileEls.length; i++) {
+    // The slots just changed shape under photos that are already showing. Give
+    // each slot the photo that suits it best, so nothing is badly cropped while
+    // it waits for its next swap.
+    const waiting = [...this.tileEls];
+    this.tileEls = plan.slots.slice(0, waiting.length).map((s) => {
+      const slotRatio = (s.cs * cellW + (s.cs - 1) * gap) / (s.rs * cellH + (s.rs - 1) * gap);
+      let best = 0;
+      let bestCost = Infinity;
+      waiting.forEach((tile, i) => {
+        const ratio = Number(tile.dataset.ratio);
+        const cost = ratio > 0 ? Math.abs(Math.log(ratio / slotRatio)) : Infinity;
+        if (cost < bestCost) { best = i; bestCost = cost; }
+      });
+      return waiting.splice(best, 1)[0];
+    });
+    for (let i = 0; i < this.tileEls.length; i++) {
       const s = plan.slots[i];
       const tile = this.tileEls[i];
       // Explicit placement (not `span` alone) so dense auto-flow can't shuffle
@@ -1505,6 +1545,7 @@ Module.register("MMM-ImmichTileSlideShow", {
   _startScroll() {
     if (!this._container || this._scrolling) return;
     this._scrolling = true;
+    this._container.classList.add('scrolling');
     this._scrollOffset = 0;
     this._lastScrollTs = 0;
     const step = (ts) => {
@@ -1528,11 +1569,16 @@ Module.register("MMM-ImmichTileSlideShow", {
       try { window.cancelAnimationFrame(this._scrollRaf); } catch (_) {}
       this._scrollRaf = 0;
     }
-    if (this._container) this._container.style.transform = '';
+    if (this._container) {
+      this._container.classList.remove('scrolling');
+      this._container.style.transform = '';
+    }
   },
 
   _checkInfiniteScrollRecycle() {
-    const m = this._computeLayoutMetrics();
+    // This runs every frame. Measuring forces a layout, so only do it after
+    // the grid has changed (_recalculateTiles() clears the cached value).
+    const m = this._scrollGrid || (this._scrollGrid = this._computeLayoutMetrics());
     if (!m) return;
     const rowStep = m.rowH + m.gap;
     // If we've scrolled more than a row, move top N tiles to bottom

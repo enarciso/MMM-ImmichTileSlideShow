@@ -40,7 +40,7 @@
     tileInfo: 'use `captions: { fields: [...] }`',
     useFullscreenBelow: 'use `fullscreen`',
     containerHeightPx: 'use `heightPx`',
-    backgroundColor: 'use `backgroundColor` under `performance` is gone — style via CSS',
+    backgroundColor: 'removed — style `.immich-tiles-wrapper` in custom.css',
     featuredAuto: 'use `featured: true|false` or `featured: { ... }`',
     featuredTilesMin: 'use `featured: { min }`',
     featuredTilesMax: 'use `featured: { max }`',
@@ -61,8 +61,8 @@
     immichConfigs: 'use `immich: { ... }` (or an array for multiple servers)',
     activeImmichConfigIndex: 'use `activeImmich`',
     lightweightMode: 'use `performance: { lightweight: true }`',
-    sizeCacheMax: 'use `performance: { sizeCacheMax }`',
-    sizeCacheTtlMinutes: 'use `performance: { sizeCacheTtlMinutes }`',
+    sizeCacheMax: 'removed — no longer needed',
+    sizeCacheTtlMinutes: 'removed — no longer needed',
     validImageFileExtensions: 'use `imageExtensions`',
     validVideoFileExtensions: 'use `videoExtensions`'
   };
@@ -168,10 +168,14 @@
     return Object.assign({}, defaults, { enabled: defaultEnabled });
   }
 
-  /** Split a comma string into a lowercase Set-friendly array. */
-  function extList(value, fallback) {
-    const src = typeof value === 'string' && value.trim() ? value : fallback;
-    return src.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+  /**
+   * Split "jpg, .png" into ["jpg", "png"]. Returns null when unset, meaning
+   * every image or video Immich has is allowed.
+   */
+  function extList(value) {
+    if (typeof value !== 'string') return null;
+    const list = value.toLowerCase().split(',').map((s) => s.trim().replace(/^\./, '')).filter(Boolean);
+    return list.length ? list : null;
   }
 
   /**
@@ -288,11 +292,13 @@
     const captions = group(raw.captions, { fields: ['date'] }, false);
     if (!Array.isArray(captions.fields) || !captions.fields.length) captions.fields = ['date'];
 
-    const performance = Object.assign(
-      { lightweight: false, maxTiles: 160, sizeCacheMax: 400, sizeCacheTtlMinutes: 30 },
-      (raw.performance && typeof raw.performance === 'object') ? raw.performance : {}
-    );
-    performance.maxTiles = Math.max(1, Number(performance.maxTiles) || 160);
+    // sizeCacheMax and sizeCacheTtlMinutes (before v2.3) are accepted but no
+    // longer do anything: there is no size cache left to tune.
+    const perfRaw = (raw.performance && typeof raw.performance === 'object') ? raw.performance : {};
+    const performance = {
+      lightweight: Boolean(perfRaw.lightweight),
+      maxTiles: Math.max(1, Number(perfRaw.maxTiles) || 160)
+    };
 
     // `immich` accepts one object or an array of servers.
     const immichRaw = raw.immich == null ? [] : (Array.isArray(raw.immich) ? raw.immich : [raw.immich]);
@@ -324,8 +330,12 @@
       fitToScreen: raw.fitToScreen === true ? true : (raw.fitToScreen === false ? false : 'auto'),
       heightPx: Number(raw.heightPx) >= 0 ? Number(raw.heightPx) : 360,
 
-      imageExtensions: extList(raw.imageExtensions, 'jpg,jpeg,png,gif,webp,heic'),
-      videoExtensions: extList(raw.videoExtensions, 'mp4,mov,m4v,webm,avi,mkv,3gp'),
+      imageExtensions: extList(raw.imageExtensions),
+      videoExtensions: extList(raw.videoExtensions),
+
+      // Re-read Immich this often; 0 turns it off. Capped at a week because
+      // setInterval overflows (and fires constantly) beyond 24.8 days.
+      refreshHours: Math.min(168, Math.max(0, raw.refreshHours == null ? 6 : (Number(raw.refreshHours) || 0))),
 
       debug: raw.debug === true
     };

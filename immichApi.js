@@ -1,506 +1,329 @@
-// modules/MMM-ImmichTileSlideShow/immichApi.js
-// Lightweight Immich API adapter with version negotiation and proxying
+/* MMM-ImmichTileSlideShow :: immichApi.js
+ *
+ * Talks to Immich: works out which server version it is, lists assets, and
+ * streams thumbnails and videos to the browser through MagicMirror so the API
+ * key stays on the server. Uses Node's built-in fetch; no npm dependencies.
+ *
+ * Version differences handled here (from Immich's published OpenAPI specs):
+ *   < v1.106   singular paths (/album, /asset)
+ *   < v1.133   memories come from /assets/memory-lane
+ *   < v3.0     album assets are inlined in /albums/{id}
+ *   >= v3.1    /memories takes a plain date and rejects a timestamp
+ *   >= v3.2    searches take `filter` and `cursor`; albumIds/page are deprecated
+ */
 
-const Log = require('logger');
-const axios = require('axios');
-// http-proxy-middleware no longer used; custom routes stream with fallback
+const crypto = require("node:crypto");
+const { Readable, pipeline } = require("node:stream");
+const Log = require("logger");
 
-const LOG_PREFIX = 'MMM-ImmichTileSlideShow :: immichApi :: ';
-const IMMICH_PROXY_URL = '/immichtilesslideshow/';
-const IMMICH_VIDEO_PROXY_URL = '/immichtilesslideshow-video/';
+const LOG_PREFIX = "MMM-ImmichTileSlideShow :: immichApi :: ";
+const IMAGE_ROUTE = "/immichtilesslideshow/";
+const VIDEO_ROUTE = "/immichtilesslideshow-video/";
+const MAX_PAGE_SIZE = 1000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const immichApi = {
-  debugOn: false,
-  apiUrls: {
-    v1_94: {
-      albums: '/album',
-      albumInfo: '/album/{id}',
-      memoryLane: '/asset/memory-lane',
-      assetInfo: '/asset/{id}',
-      assetDownload: '/asset/file/{id}?isWeb=true',
-      assetOriginal: '/asset/file/{id}',
-      serverInfoUrl: '/server-info/version',
-      search: 'NOT SUPPORTED',
-      videoStream: '/asset/file/{id}?isWeb=true'
-    },
-    v1_106: {
-      previousVersion: 'v1_94',
-      albums: '/albums',
-      albumInfo: '/albums/{id}',
-      memoryLane: '/assets/memory-lane',
-      assetInfo: '/assets/{id}',
-      // Prefer preview, then thumbnail; keep original as fallback
-      assetPreview: '/assets/{id}/thumbnail?size=preview',
-      assetDownload: '/assets/{id}/thumbnail?size=thumbnail',
-      assetOriginal: '/assets/{id}/original',
-      serverInfoUrl: '/server-info/version',
-      search: 'NOT SUPPORTED',
-      // Use Immich's encoded video stream endpoint to reduce client load
-      videoStream: '/assets/{id}/video'
-    },
-    v1_118: {
-      previousVersion: 'v1_106',
-      albums: '/albums',
-      albumInfo: '/albums/{id}',
-      memoryLane: '/assets/memory-lane',
-      assetInfo: '/assets/{id}',
-      // Prefer preview, then thumbnail; keep original as fallback
-      assetPreview: '/assets/{id}/thumbnail?size=preview',
-      assetDownload: '/assets/{id}/thumbnail?size=thumbnail',
-      assetOriginal: '/assets/{id}/original',
-      serverInfoUrl: '/server/version',
-      search: '/search/smart',
-      // Use Immich's encoded video stream endpoint to reduce client load
-      videoStream: '/assets/{id}/video'
-    },
-    v1_133: {
-      previousVersion: 'v1_118',
-      albums: '/albums',
-      albumInfo: '/albums/{id}',
-      memoryLane: '/memories',
-      assetInfo: '/assets/{id}',
-      // Prefer preview, then thumbnail; keep original as fallback
-      assetPreview: '/assets/{id}/thumbnail?size=preview',
-      assetDownload: '/assets/{id}/thumbnail?size=thumbnail',
-      assetOriginal: '/assets/{id}/original',
-      serverInfoUrl: '/server/version',
-      search: '/search/smart',
-      randomSearch: '/search/random',
-      // Use Immich's encoded video stream endpoint to reduce client load
-      videoStream: '/assets/{id}/video'
-    },
-    v3_0: {
-      previousVersion: 'v1_133',
-      albums: '/albums',
-      albumInfo: '/albums/{id}',              // v3: metadata only, no inline assets
-      albumAssetsSearch: '/search/metadata',  // POST { albumIds:[id], size, page }
-      memoryLane: '/memories',
-      assetInfo: '/assets/{id}',
-      assetPreview: '/assets/{id}/thumbnail?size=preview',
-      assetDownload: '/assets/{id}/thumbnail?size=thumbnail',
-      assetOriginal: '/assets/{id}/original',
-      serverInfoUrl: '/server/version',
-      search: '/search/smart',
-      randomSearch: '/search/random',
-      videoStream: '/assets/{id}/video/playback' // v3: /video -> /video/playback
-    }
-  },
+// Only these reach the browser. Anything else Immich (or a proxy in front of
+// it) sends, such as cookies or hop-by-hop headers, stays here.
+const FORWARDED_HEADERS = ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control"];
 
-  apiLevel: 'v1_133',
-  apiBaseUrl: '/api',
-  http: null,
-  preferThumbnail: false,
+// Originals a browser can draw. Falling back to a HEIC or RAW original would
+// send tens of megabytes to a Raspberry Pi only for it to show nothing.
+const DISPLAYABLE_ORIGINALS = /^image\/(jpeg|png|webp|gif|avif)\b/i;
 
+// Search options that sit beside `filter`; every other one is a legacy field,
+// and Immich refuses to combine those with `filter`.
+const NON_LEGACY_SEARCH_KEYS = new Set(["filter", "size", "withExif", "withPeople", "withStacked"]);
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Local calendar date as YYYY-MM-DD. toISOString() would shift it to UTC. */
+function localDate(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+class ImmichClient {
   /**
-   * Initialize HTTP client and set up proxy route
-   * @param {object} config - Immich config containing url, apiKey, timeout
-   * @param {import('express').Express} expressApp
-   * @param {boolean} force
+   * @param {object} config
+   * @param {string} config.url Immich base URL, with or without a trailing slash or /api
+   * @param {string} config.apiKey
+   * @param {number} [config.timeout] ms
+   * @param {boolean} [config.preferThumbnail] try the small thumbnail before the preview
    */
-  init: async function (config, expressApp, force) {
-    if (this.http === null || force) {
-      this.preferThumbnail = !!config.preferThumbnail;
-      this.http = axios.create({
-        baseURL: config.url + this.apiBaseUrl,
-        timeout: config.timeout || 6000,
-        validateStatus: (status) => status >= 200 && status < 499,
-        headers: {
-          'x-api-key': config.apiKey,
-          Accept: 'application/json'
-        }
-      });
-
-      // Determine server version
-      let serverVersion = { major: -1, minor: -1, patch: -1 };
-      try {
-        Log.debug(LOG_PREFIX + 'fetching server version...');
-        let response = await this.http.get(this.apiUrls[this.apiLevel].serverInfoUrl, {
-          responseType: 'json'
-        });
-        if (response.status === 200) {
-          serverVersion = response.data;
-        } else {
-          let found = false;
-          while (!found && !!this.apiUrls[this.apiLevel].previousVersion) {
-            this.apiLevel = this.apiUrls[this.apiLevel].previousVersion;
-            Log.debug(LOG_PREFIX + `retry server version (${this.apiLevel})...`);
-            response = await this.http.get(this.apiUrls[this.apiLevel].serverInfoUrl, { responseType: 'json' });
-            if (response.status === 200) {
-              serverVersion = response.data;
-              found = true;
-            }
-          }
-          if (!found) Log.error(LOG_PREFIX + 'unexpected response from Immich', response.status, response.statusText);
-        }
-      } catch (e) {
-        Log.error(LOG_PREFIX + 'Exception while fetching server version', e.message);
-      }
-
-      if (serverVersion.major > -1) {
-        if (serverVersion.major >= 3) {
-          this.apiLevel = 'v3_0';
-        } else if (serverVersion.major === 1) {
-          if (serverVersion.minor >= 106 && serverVersion.minor < 118) {
-            this.apiLevel = 'v1_106';
-          } else if (serverVersion.minor < 106) {
-            this.apiLevel = 'v1_94';
-          }
-        }
-      } else {
-        throw new Error('Failed to get Immich version. Cannot proceed.');
-      }
-
-      // Image route with preview -> thumbnail -> original fallback (guard against duplicates)
-      if (!this._imageProxySetup) {
-        if (this.debugOn) Log.info(LOG_PREFIX + '[debug] setting up image route at ' + IMMICH_PROXY_URL);
-        expressApp.get(IMMICH_PROXY_URL + ':id', async (req, res) => {
-          const imageId = req.params.id;
-          const urls = [];
-          const conf = this.apiUrls[this.apiLevel];
-          // Order of preference for images: when preferThumbnail=true, try smaller thumbnail first
-          if (this.preferThumbnail) {
-            if (conf.assetDownload) urls.push(conf.assetDownload.replace('{id}', imageId));
-            if (conf.assetPreview) urls.push(conf.assetPreview.replace('{id}', imageId));
-          } else {
-            if (conf.assetPreview) urls.push(conf.assetPreview.replace('{id}', imageId));
-            if (conf.assetDownload) urls.push(conf.assetDownload.replace('{id}', imageId));
-          }
-          if (conf.assetOriginal) urls.push(conf.assetOriginal.replace('{id}', imageId));
-          for (let i = 0; i < urls.length; i++) {
-            const p = urls[i];
-            try {
-              if (this.debugOn) Log.info(LOG_PREFIX + `[debug] image fetch try ${i + 1}/${urls.length}: ${p}`);
-              const headers = { Accept: req.headers['accept'] || 'application/octet-stream' };
-              if (req.headers['if-none-match']) headers['If-None-Match'] = req.headers['if-none-match'];
-              if (req.headers['if-modified-since']) headers['If-Modified-Since'] = req.headers['if-modified-since'];
-              const upstream = await this.http.get(p, { responseType: 'stream', headers });
-              if ((upstream.status >= 200 && upstream.status < 300) || upstream.status === 304) {
-                // Forward upstream headers and status
-                for (const [k, v] of Object.entries(upstream.headers || {})) {
-                  if (typeof v !== 'undefined' && v !== null) res.setHeader(k, v);
-                }
-                res.status(upstream.status);
-                if (upstream.status === 304) { res.end(); return; }
-                upstream.data.on('error', () => { try { res.end(); } catch (_) {} });
-                upstream.data.pipe(res);
-                return;
-              }
-              if (upstream.status === 404 && i < urls.length - 1) continue;
-              res.status(upstream.status).end();
-              return;
-            } catch (e) {
-              if (i < urls.length - 1) continue;
-              Log.warn(LOG_PREFIX + 'image route error: ' + e.message);
-              res.status(502).end();
-              return;
-            }
-          }
-        });
-        this._imageProxySetup = true;
-      }
-
-      // Video route with encoded -> original fallback; forward Range/conditional headers
-      if (!this._videoProxySetup) {
-        if (this.debugOn) Log.info(LOG_PREFIX + '[debug] setting up video route at ' + IMMICH_VIDEO_PROXY_URL);
-        expressApp.get(IMMICH_VIDEO_PROXY_URL + ':id', async (req, res) => {
-          const assetId = req.params.id;
-          const urls = [];
-          const conf = this.apiUrls[this.apiLevel];
-          if (conf.videoStream) urls.push(conf.videoStream.replace('{id}', assetId));
-          if (conf.assetOriginal) urls.push(conf.assetOriginal.replace('{id}', assetId));
-          for (let i = 0; i < urls.length; i++) {
-            const p = urls[i];
-            try {
-              const headers = { Accept: req.headers['accept'] || '*/*' };
-              if (req.headers['range']) headers['Range'] = req.headers['range'];
-              if (req.headers['if-none-match']) headers['If-None-Match'] = req.headers['if-none-match'];
-              if (req.headers['if-modified-since']) headers['If-Modified-Since'] = req.headers['if-modified-since'];
-              if (this.debugOn) Log.info(LOG_PREFIX + `[debug] video fetch try ${i + 1}/${urls.length}: ${p}`);
-              const upstream = await this.http.get(p, { responseType: 'stream', headers });
-              if ((upstream.status >= 200 && upstream.status < 300) || upstream.status === 304) {
-                for (const [k, v] of Object.entries(upstream.headers || {})) {
-                  if (typeof v !== 'undefined' && v !== null) res.setHeader(k, v);
-                }
-                res.status(upstream.status);
-                if (upstream.status === 304) { res.end(); return; }
-                upstream.data.on('error', () => { try { res.end(); } catch (_) {} });
-                upstream.data.pipe(res);
-                return;
-              }
-              if (upstream.status === 404 && i < urls.length - 1) continue;
-              res.status(upstream.status).end();
-              return;
-            } catch (e) {
-              if (i < urls.length - 1) continue;
-              Log.warn(LOG_PREFIX + 'video route error: ' + e.message);
-              res.status(502).end();
-              return;
-            }
-          }
-        });
-        this._videoProxySetup = true;
-      }
-      if (this.debugOn) Log.info(LOG_PREFIX + '[debug] Server API level -> ' + this.apiLevel);
-      else Log.debug(LOG_PREFIX + 'Server API level -> ' + this.apiLevel);
-    }
-  },
-
-  getAlbumNameToIdMap: async function () {
-    const map = new Map();
-    try {
-      const response = await this.http.get(this.apiUrls[this.apiLevel].albums, { responseType: 'json' });
-      if (response.status === 200) {
-        if (this.debugOn) Log.info(LOG_PREFIX + `[debug] albums received: ${response.data.length}`);
-        for (const album of response.data) {
-          const name = album.albumName || album.name || album.title || (album['album_name']) || null;
-          if (name) map.set(name, album.id);
-        }
-      } else {
-        Log.error(LOG_PREFIX + 'unexpected response (albums)', response.status, response.statusText);
-      }
-    } catch (e) {
-      Log.error(LOG_PREFIX + 'Exception (albums)', e.message);
-    }
-    return map;
-  },
-
-  findAlbumIds: async function (albumNames) {
-    const albumMap = await this.getAlbumNameToIdMap();
-    let ids = [];
-    for (const name of albumNames) {
-      if (albumMap.has(name)) ids = ids.concat(albumMap.get(name));
-      else Log.error(LOG_PREFIX + `no album named "${name}" (case sensitive)`);
-    }
-    return ids;
-  },
-
-  /**
-   * Fetch all assets for a single album.
-   * @param {string} albumId
-   * @param {{ onPage?: (items: any[], meta: { page: number, total: number, albumId: string }) => (Promise<void>|void) }} [opts]
-   *   onPage is invoked once per page as soon as it arrives, enabling progressive rendering.
-   */
-  getAlbumAssets: async function (albumId, opts) {
-    const conf = this.apiUrls[this.apiLevel];
-    const onPage = opts && typeof opts.onPage === 'function' ? opts.onPage : null;
-
-    // v3+: assets are no longer inlined in /albums/{id}; page through /search/metadata.
-    if (conf.albumAssetsSearch) {
-      // Fetch album metadata once to tag assets with albumName.
-      let albumName = null;
-      try {
-        const meta = await this.http.get(conf.albumInfo.replace('{id}', albumId), { responseType: 'json' });
-        if (meta.status === 200) albumName = meta.data.albumName || null;
-      } catch (_) { /* non-fatal */ }
-
-      const images = [];
-      let page = 1;
-      // Try large page sizes first; server may cap. Fall back on 400/422.
-      let size = 1000;
-      while (true) {
-        const body = { albumIds: [albumId], size, page };
-        let res;
-        try {
-          res = await this.http.post(conf.albumAssetsSearch, body, { responseType: 'json' });
-        } catch (e) {
-          Log.error(LOG_PREFIX + `Exception (albumAssetsSearch) album=${albumId} page=${page}: ${e.message}`);
-          break;
-        }
-        if (res.status === 400 || res.status === 422) {
-          if (size > 250) { size = size === 1000 ? 500 : 250; continue; }
-          Log.error(LOG_PREFIX + `search/metadata rejected page=${page} size=${size} status=${res.status}`);
-          break;
-        }
-        if (res.status !== 200) {
-          Log.error(LOG_PREFIX + `search/metadata unexpected status ${res.status} ${res.statusText} album=${albumId} page=${page}`);
-          break;
-        }
-        const items = (res.data && res.data.assets && Array.isArray(res.data.assets.items)) ? res.data.assets.items : [];
-        const total = (res.data && res.data.assets && Number(res.data.assets.total)) || 0;
-        if (albumName) items.forEach((img) => (img.albumName = albumName));
-        images.push(...items);
-        if (onPage && items.length) {
-          try { await onPage(items, { page, total, albumId }); } catch (e) { Log.warn(LOG_PREFIX + `onPage error: ${e.message}`); }
-        }
-        if (this.debugOn) Log.info(LOG_PREFIX + `[debug] album ${albumId} page=${page} got=${items.length} total=${total} accum=${images.length}`);
-        const next = res.data && res.data.assets && res.data.assets.nextPage;
-        if (!items.length || !next) break;
-        const nextPageNum = Number(next);
-        if (!Number.isFinite(nextPageNum) || nextPageNum <= page) break;
-        page = nextPageNum;
-      }
-      return images;
-    }
-
-    // Legacy (v1.x): assets are inline on /albums/{id}.
-    let images = [];
-    try {
-      const response = await this.http.get(conf.albumInfo.replace('{id}', albumId), { responseType: 'json' });
-      if (response.status === 200 && Array.isArray(response.data && response.data.assets)) {
-        images = [...response.data.assets];
-        if (response.data.albumName) {
-          images.forEach((img) => (img.albumName = response.data.albumName));
-        }
-        if (onPage && images.length) {
-          try { await onPage(images, { page: 1, total: images.length, albumId }); } catch (e) { Log.warn(LOG_PREFIX + `onPage error: ${e.message}`); }
-        }
-        if (this.debugOn) Log.info(LOG_PREFIX + `[debug] album ${albumId} assets: ${images.length}`);
-      } else if (response.status === 200) {
-        Log.error(LOG_PREFIX + `albumInfo response missing assets array; keys=${Object.keys(response.data || {}).join(',')}`);
-      } else {
-        Log.error(LOG_PREFIX + 'unexpected response (albumInfo)', response.status, response.statusText);
-      }
-    } catch (e) {
-      Log.error(LOG_PREFIX + 'Exception (albumInfo)', e.message);
-    }
-    return images;
-  },
-
-  /**
-   * Fetch assets across multiple albums sequentially.
-   * @param {string[]} albumIds
-   * @param {{ onPage?: (items: any[], meta: { page: number, total: number, albumId: string }) => (Promise<void>|void) }} [opts]
-   */
-  getAlbumAssetsForAlbumIds: async function (albumIds, opts) {
-    let images = [];
-    for (const id of albumIds) {
-      const current = await this.getAlbumAssets(id, opts);
-      if (current && current.length) images = images.concat(current);
-    }
-    return images;
-  },
-
-  getMemoryLaneAssets: async function (numDays) {
-    let images = [];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    for (let i = 0; i < numDays; i++) {
-      const params =
-        (this.apiLevel === 'v1_133' || this.apiLevel === 'v3_0')
-          ? { for: today.toISOString(), type: 'on_this_day' }
-          : { day: today.getDate(), month: today.getMonth() + 1 };
-      try {
-        const response = await this.http.get(this.apiUrls[this.apiLevel].memoryLane, { params, responseType: 'json' });
-        if (response.status === 200) {
-          response.data.forEach((m) => (images = m.assets.concat(images)));
-          if (this.debugOn) Log.info(LOG_PREFIX + `[debug] memory lane day ${today.toISOString()} count: ${response.data.length}`);
-        } else {
-          Log.error(LOG_PREFIX + 'unexpected response (memoryLane)', response.status, response.statusText);
-        }
-      } catch (e) {
-        Log.error(LOG_PREFIX + 'Exception (memoryLane)', e.message);
-      }
-      today.setDate(today.getDate() - 1);
-    }
-    return images;
-  },
-
-  searchAssets: async function (query, size) {
-    let images = [];
-    try {
-      const body = { ...(query || {}), size: size || 100 };
-      if (this.debugOn) Log.info(LOG_PREFIX + '[debug] search body ' + JSON.stringify(body));
-      const response = await this.http.post(this.apiUrls[this.apiLevel].search, body, { responseType: 'json' });
-      if (response.status === 200) images = response.data.assets?.items || response.data.items || response.data || [];
-      else Log.error(LOG_PREFIX + 'unexpected response (search)', response.status, response.statusText);
-    } catch (e) {
-      Log.error(LOG_PREFIX + 'Exception (search)', e.message);
-    }
-    return images;
-  },
-
-  randomSearchAssets: async function (size, query) {
-    let images = [];
-    try {
-      const body = { size: size || 100, ...(query || {}) };
-      if (this.debugOn) Log.info(LOG_PREFIX + '[debug] random body ' + JSON.stringify(body));
-      const response = await this.http.post(this.apiUrls[this.apiLevel].randomSearch, body, { responseType: 'json' });
-      if (response.status === 200) images = response.data || [];
-      else Log.error(LOG_PREFIX + 'unexpected response (random)', response.status, response.statusText);
-    } catch (e) {
-      Log.error(LOG_PREFIX + 'Exception (random)', e.message);
-    }
-    return images;
-  },
-
-  anniversarySearchAssets: async function (datesBack, datesForward, startYear, endYear, querySize, query) {
-    let images = [];
-    const today = new Date();
-    const currentDay = today.getDate();
-    try {
-      const startDate = new Date(today);
-      startDate.setDate(currentDay - datesBack);
-      const endDate = new Date(today);
-      endDate.setDate(currentDay + datesForward);
-      const startMonth = startDate.getMonth();
-      const startDay = startDate.getDate();
-      const endMonth = endDate.getMonth();
-      const endDay = endDate.getDate();
-
-      for (let year = startYear; year <= endYear; year++) {
-        let searchStartYear = year;
-        let searchEndYear = year;
-        if (startMonth > endMonth || (startMonth === endMonth && startDay > endDay)) searchEndYear = year + 1;
-
-        const yStart = new Date(searchStartYear, startMonth, startDay);
-        const yEnd = new Date(searchEndYear, endMonth, endDay);
-        const body = {
-          ...(query || {}),
-          size: querySize || 100,
-          takenAfter: yStart.toISOString().split('T')[0] + 'T00:00:00.000Z',
-          takenBefore: yEnd.toISOString().split('T')[0] + 'T23:59:59.999Z'
-        };
-        try {
-          const response = await this.http.post(this.apiUrls[this.apiLevel].randomSearch, body, { responseType: 'json' });
-          if (response.status === 200) images = images.concat(response.data || []);
-        } catch (e) {
-          Log.warn(LOG_PREFIX + `anniversary year ${year} failed: ` + e.message);
-        }
-      }
-    } catch (e) {
-      Log.error(LOG_PREFIX + 'Exception (anniversary)', e.message);
-    }
-    return images;
-  },
-
-  getAssetInfo: async function (imageId) {
-    let assetInfo = { exifInfo: [], people: [] };
-    try {
-      const res = await this.http.get(this.apiUrls[this.apiLevel].assetInfo.replace('{id}', imageId), { responseType: 'json' });
-      if (res.status === 200) {
-        assetInfo.exifInfo = res.data.exifInfo || [];
-        assetInfo.people = res.data.people || [];
-      }
-    } catch (e) {
-      Log.error(LOG_PREFIX + 'Exception (assetInfo)', e.message);
-    }
-    return assetInfo;
-  },
-
-  getBase64EncodedAsset: async function (imageId) {
-    let base64Image = null;
-    try {
-      const bin = await this.http.get(this.apiUrls[this.apiLevel].assetDownload.replace('{id}', imageId), {
-        headers: { Accept: 'application/octet-stream' },
-        responseType: 'arraybuffer'
-      });
-      if (bin.status === 200) {
-        const buf = Buffer.from(bin.data);
-        base64Image = `data:${bin.headers['content-type']};base64, ` + buf.toString('base64');
-      }
-    } catch (e) {
-      Log.error(LOG_PREFIX + 'Exception (asset blob)', e.message);
-    }
-    return base64Image;
-  },
-
-  getImageLink: function (imageId) {
-    return IMMICH_PROXY_URL + imageId;
-  },
-
-  getVideoLink: function (imageId) {
-    return IMMICH_VIDEO_PROXY_URL + imageId;
+  constructor({ url, apiKey, timeout, preferThumbnail }) {
+    this.baseUrl = `${String(url).trim().replace(/\/+$/, "").replace(/\/api$/, "")}/api`;
+    this.apiKey = apiKey;
+    this.timeout = timeout || 10000;
+    this.preferThumbnail = Boolean(preferThumbnail);
+    this.version = null;
+    this.retryDelayMs = 2000;
+    // Names this client in media URLs. Also changes with the thumbnail
+    // preference, so switching it isn't masked by the browser's cache.
+    this.key = crypto.createHash("sha256").update([this.baseUrl, apiKey, this.preferThumbnail].join("|")).digest("hex").slice(0, 8);
   }
-};
 
-module.exports = immichApi;
+  /** True when the server is at least version `major.minor`. */
+  atLeast(major, minor) {
+    const v = this.version;
+    return v.major > major || (v.major === major && v.minor >= minor);
+  }
+
+  /**
+   * Send one API request and return the parsed JSON body.
+   * Throws an Error with a readable message, and `status` when Immich answered.
+   */
+  async request(method, path, { params, body } = {}) {
+    const query = params ? `?${new URLSearchParams(params)}` : "";
+    const headers = { "x-api-key": this.apiKey, Accept: "application/json" };
+    if (body) headers["Content-Type"] = "application/json";
+    let res;
+    try {
+      res = await fetch(this.baseUrl + path + query, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(this.timeout)
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      const reason = e.name === "TimeoutError" ? `no answer within ${this.timeout} ms` : (e.cause && (e.cause.code || e.cause.message)) || e.message;
+      throw new Error(`Can't reach Immich (${method} ${path}): ${reason}`, { cause: e });
+    }
+    let detail = "";
+    try { detail = (await res.json()).message || ""; } catch { /* not JSON */ }
+    const error = new Error(`Immich answered ${res.status} to ${method} ${path}${detail ? `: ${String(detail).slice(0, 200)}` : ""}`);
+    error.status = res.status;
+    throw error;
+  }
+
+  /** Detect the server version. The endpoint moved during v1. */
+  async connect() {
+    let version;
+    try {
+      version = await this.request("GET", "/server/version");
+    } catch (e) {
+      if (e.status !== 404) throw e;
+      version = await this.request("GET", "/server-info/version");
+    }
+    if (!Number.isInteger(version.major)) throw new Error("Unexpected answer to the version check. Is `url` an Immich server?");
+    this.version = version;
+    Log.info(`${LOG_PREFIX}connected to Immich v${version.major}.${version.minor}.${version.patch}`);
+    return this;
+  }
+
+  /** Every album the key can see, as { id, name }. */
+  async listAlbums() {
+    const path = this.atLeast(1, 106) ? "/albums" : "/album";
+    let list = await this.request("GET", path);
+    if (!this.atLeast(3, 0)) {
+      // Older servers leave albums shared with you out of the plain list.
+      const shared = await this.request("GET", path, { params: { shared: "true" } }).catch(() => []);
+      list = [...list, ...shared];
+    }
+    const albums = new Map(list.map((a) => [a.id, { id: a.id, name: a.albumName }]));
+    return [...albums.values()];
+  }
+
+  /**
+   * Fetch an album's assets, calling `onPage` with each page as it arrives.
+   * @param {string} albumId
+   * @param {(items: object[]) => void} onPage
+   */
+  async eachAlbumPage(albumId, onPage) {
+    const album = await this.request("GET", `${this.atLeast(1, 106) ? "/albums" : "/album"}/${encodeURIComponent(albumId)}`);
+    const emit = (items) => {
+      for (const item of items) item.albumName = album.albumName;
+      if (items.length) onPage(items);
+    };
+    if (!this.atLeast(3, 0)) {
+      emit(album.assets || []);
+      return;
+    }
+
+    const useCursor = this.atLeast(3, 2);
+    const body = useCursor
+      ? { filter: { albumIds: { any: [albumId] } }, size: MAX_PAGE_SIZE }
+      : { albumIds: [albumId], size: MAX_PAGE_SIZE, page: 1 };
+    let next = null;
+    do {
+      const { assets } = await this._searchWithRetry(body);
+      emit(assets.items);
+      const previous = next;
+      next = (useCursor ? assets.nextCursor : Number(assets.nextPage)) || null;
+      if (!assets.items.length || next === previous) break;
+      body[useCursor ? "cursor" : "page"] = next;
+    } while (next);
+  }
+
+  /** One slow or failed page shouldn't cost the rest of a large album. */
+  async _searchWithRetry(body) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.request("POST", "/search/metadata", { body });
+      } catch (e) {
+        const permanent = e.status >= 400 && e.status < 500;
+        if (permanent || attempt === 3) throw e;
+        await sleep(this.retryDelayMs * attempt);
+      }
+    }
+  }
+
+  /** "On this day" memories for today and the `days - 1` days before it. */
+  async memories(days, now = new Date()) {
+    const assets = [];
+    let failures = 0;
+    for (let back = 0; back < days; back++) {
+      const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - back);
+      try {
+        const found = this.atLeast(1, 133)
+          ? await this.request("GET", "/memories", {
+            params: { for: this.atLeast(3, 1) ? localDate(day) : `${localDate(day)}T00:00:00.000Z`, type: "on_this_day" }
+          })
+          : await this.request("GET", this.atLeast(1, 106) ? "/assets/memory-lane" : "/asset/memory-lane", {
+            params: { day: day.getDate(), month: day.getMonth() + 1 }
+          });
+        for (const memory of found) assets.push(...memory.assets);
+      } catch (e) {
+        if (++failures === days || e.status === 401 || e.status === 403) throw e;
+        Log.warn(`${LOG_PREFIX}memories for ${localDate(day)} failed: ${e.message}`);
+      }
+    }
+    return assets;
+  }
+
+  /** Smart search when there's something to search for, otherwise a metadata search. */
+  async search(query, size) {
+    const body = { ...query, size: clampSize(size) };
+    const smart = body.query || body.queryAssetId;
+    const data = await this.request("POST", smart ? "/search/smart" : "/search/metadata", { body });
+    return data.assets.items;
+  }
+
+  async random(query, size) {
+    return this.request("POST", "/search/random", { body: { ...query, size: clampSize(size) } });
+  }
+
+  /** Random assets taken within a few days of today's date, for each year in a range. */
+  async anniversary({ back, forward, startYear, endYear }, query, size, now = new Date()) {
+    const legacyQuery = Object.keys(query || {}).some((key) => !NON_LEGACY_SEARCH_KEYS.has(key));
+    const assets = [];
+    let failures = 0;
+    for (let year = startYear; year <= endYear; year++) {
+      const from = `${localDate(new Date(year, now.getMonth(), now.getDate() - back))}T00:00:00.000Z`;
+      const to = `${localDate(new Date(year, now.getMonth(), now.getDate() + forward))}T23:59:59.999Z`;
+      const dated = this.atLeast(3, 2) && !legacyQuery
+        ? { ...query, filter: { ...(query && query.filter), takenAt: { gte: from, lte: to } } }
+        : { ...query, takenAfter: from, takenBefore: to };
+      try {
+        assets.push(...await this.random(dated, size));
+      } catch (e) {
+        if (++failures > endYear - startYear || e.status === 401 || e.status === 403) throw e;
+        Log.warn(`${LOG_PREFIX}anniversary search for ${year} failed: ${e.message}`);
+      }
+    }
+    return assets;
+  }
+
+  imageLink(id) {
+    return `${IMAGE_ROUTE}${id}?s=${this.key}`;
+  }
+
+  videoLink(id) {
+    return `${VIDEO_ROUTE}${id}?s=${this.key}`;
+  }
+
+  /** Upstream paths to try for an asset, best first. */
+  mediaPaths(kind, id) {
+    if (!this.atLeast(1, 106)) {
+      return [`/asset/file/${id}?isWeb=true`, `/asset/file/${id}`];
+    }
+    if (kind === "video") return [`/assets/${id}/video/playback`];
+    const sized = [`/assets/${id}/thumbnail?size=preview`, `/assets/${id}/thumbnail?size=thumbnail`];
+    if (this.preferThumbnail) sized.reverse();
+    return [...sized, `/assets/${id}/original`];
+  }
+
+  /**
+   * Stream one asset to the browser, trying smaller renditions first and
+   * moving on to the next when Immich doesn't have it.
+   */
+  async sendMedia(kind, id, req, res) {
+    const abort = new AbortController();
+    // Stop downloading from Immich as soon as the browser goes away, which it
+    // does every time a video tile is replaced.
+    res.on("close", () => abort.abort());
+
+    const headers = {
+      "x-api-key": this.apiKey,
+      "Accept-Encoding": "identity",
+      // Without this, fetch adds "no-cache" to conditional requests, and Immich
+      // then sends the whole photo again instead of a 304.
+      "Cache-Control": "max-age=0"
+    };
+    for (const name of ["range", "if-none-match", "if-modified-since"]) {
+      if (req.headers[name]) headers[name] = req.headers[name];
+    }
+
+    let status = 404;
+    for (const path of this.mediaPaths(kind, id)) {
+      // The timeout covers the wait for an answer, not the whole transfer.
+      const timer = setTimeout(() => abort.abort(), this.timeout);
+      let upstream;
+      try {
+        upstream = await fetch(this.baseUrl + path, { headers, signal: abort.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      status = upstream.status;
+      const type = upstream.headers.get("content-type") || "";
+      const usable = upstream.ok && type.startsWith(`${kind}/`) && (!path.endsWith("/original") || DISPLAYABLE_ORIGINALS.test(type));
+      if (!usable && status !== 304) {
+        if (upstream.body) await upstream.body.cancel();
+        if (upstream.ok) status = 404;
+        if (status === 404) continue;
+        break;
+      }
+      for (const name of FORWARDED_HEADERS) {
+        const value = upstream.headers.get(name);
+        if (value) res.setHeader(name, value);
+      }
+      res.status(status);
+      if (!upstream.body) { res.end(); return; }
+      pipeline(Readable.fromWeb(upstream.body), res, () => { /* either side hung up; nothing left to send */ });
+      return;
+    }
+    res.status(status).end();
+  }
+}
+
+/** Immich rejects a search for more than 1000 assets. */
+function clampSize(size) {
+  return Math.min(MAX_PAGE_SIZE, Math.max(1, Math.round(size) || 100));
+}
+
+/**
+ * Serve images and videos to the browser.
+ * @param {object} expressApp
+ * @param {Map<string, ImmichClient>} clients connected clients by key
+ */
+function registerMediaRoutes(expressApp, clients) {
+  const serve = (kind) => async (req, res) => {
+    // The ID becomes part of a URL that carries the API key. Accept nothing
+    // but a UUID, or "../albums" would hand Immich's API to the whole network.
+    if (!UUID_RE.test(req.params.id)) { res.status(400).end(); return; }
+    const client = clients.get(req.query.s);
+    if (!client) { res.status(503).end(); return; }
+    try {
+      await client.sendMedia(kind, req.params.id, req, res);
+    } catch (e) {
+      if (res.destroyed) return; // the browser left first
+      Log.warn(`${LOG_PREFIX}${kind} ${req.params.id} failed: ${(e.cause && e.cause.code) || e.message}`);
+      if (res.headersSent) res.destroy();
+      else res.status(502).end();
+    }
+  };
+  expressApp.get(`${IMAGE_ROUTE}:id`, serve("image"));
+  expressApp.get(`${VIDEO_ROUTE}:id`, serve("video"));
+}
+
+module.exports = { ImmichClient, registerMediaRoutes, localDate };
