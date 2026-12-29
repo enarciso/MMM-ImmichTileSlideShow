@@ -39,7 +39,7 @@
       file: (f) => `/${f}`,
       translate: () => "Immich Tiles",
       socket: () => ({ socket: { on: (event, fn) => { listeners[event] = fn; } } }),
-      sendSocketNotification: (notification, payload) => fetch("/send", { method: "POST", body: JSON.stringify({ notification, payload }) })
+      sendSocketNotification: (notification, payload) => fetch("/send", { method: "POST", body: JSON.stringify({ notification, payload, config: demo.config }) })
     });
     window.demo = demo;
     const events = new EventSource("/events");

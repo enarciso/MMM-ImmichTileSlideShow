@@ -3,7 +3,6 @@ const assert = require("node:assert/strict");
 const { createApp, createHelper, logs } = require("./support/magicmirror.js");
 const { API_KEY, createFakeImmich, makeAssets, uuid } = require("./support/fake-immich.js");
 const { ImmichClient, localDate } = require("../immichApi.js");
-const { normalize } = require("../configSchema.js");
 
 const ALBUM = uuid(1, 0xa1b);
 
@@ -22,11 +21,11 @@ async function setup(t, options = {}) {
     await immich.close();
     delete global.config;
   });
-  const register = (overrides = {}, extra = {}) => helper.socketNotificationReceived("IMMICH_TILES_REGISTER", {
-    clientId: "display-1",
-    config: normalize({ ...overrides, immich: { url: immich.url, apiKey: API_KEY, source: "album", album: "Family", ...overrides.immich } }),
-    ...extra
-  });
+  const register = (overrides = {}, extra = {}) => {
+    const config = { ...overrides, immich: { url: immich.url, apiKey: API_KEY, source: "album", album: "Family", ...overrides.immich } };
+    global.config = { modules: [{ module: "clock" }, { module: helper.name, config }] };
+    return helper.socketNotificationReceived("IMMICH_TILES_REGISTER", { clientId: "display-1", instance: 0, ...extra });
+  };
   return { immich, app, helper, register };
 }
 
@@ -107,15 +106,46 @@ test("the API key is never sent to the browser", async (t) => {
   assert.ok(!JSON.stringify(helper.sent).includes(API_KEY));
 });
 
-test("a server that isn't in config.js is refused", async (t) => {
+test("settings sent by a browser are ignored", async (t) => {
   const { helper, immich, register } = await setup(t);
-  global.config = { modules: [{ module: helper.name, config: { immich: { url: "http://somewhere.else" } } }] };
-  await register();
-  assert.equal(immich.requests.length, 0);
+  await register({}, {
+    config: { immich: [{ url: "http://somewhere.else", apiKey: API_KEY, source: "album", albumNames: [API_KEY], albumIds: [] }], activeImmich: 0 }
+  });
+  assert.equal(images(helper).length, 30, "loaded what config.js asks for");
+  assert.ok(immich.requests.length > 0);
+  assert.ok(!JSON.stringify(helper.sent).includes(API_KEY));
+});
+
+test("a secret can't be read back through the message fields", async (t) => {
+  // MagicMirror has replaced **SECRET_IMMICH_KEY** with the key by this point.
+  const { helper, immich, register } = await setup(t);
+  for (const extra of [{ clientId: API_KEY }, { clientId: `display-${"k".repeat(43)}` }, { clientId: { a: API_KEY } }, { clientId: ["display-1"] }, { instance: API_KEY }, { instance: 7 }, { instance: "length" }]) {
+    await register({}, extra);
+  }
   assert.equal(helper.sent.length, 0);
-  global.config.modules[0].config.immich = [{ url: immich.url }];
-  await register();
-  assert.ok(images(helper).length > 0);
+  assert.equal(immich.requests.length, 0);
+});
+
+test("a malformed key or address isn't quoted in the error", async (t) => {
+  const { helper, register } = await setup(t);
+  for (const immich of [{ apiKey: "top\nsecret" }, { url: "http://me:topsecret@localhost" }, { url: "topsecret" }]) {
+    helper.sent.length = 0;
+    await register({ immich });
+    assert.match(helper.sent[0].payload.error, /malformed|ERR_INVALID_URL/);
+    assert.ok(!/top\s?secret/.test(JSON.stringify(helper.sent) + JSON.stringify(logs)));
+  }
+});
+
+test("each copy of the module gets its own settings", async (t) => {
+  const { helper, immich } = await setup(t);
+  const base = { url: immich.url, apiKey: API_KEY, source: "random" };
+  const entry = (size, more) => ({ module: helper.name, config: { immich: { ...base, size } }, ...more });
+  global.config = { modules: [entry(3), entry(9, { disabled: true }), { module: "clock" }, entry(5)] };
+  for (const [instance, count] of [[0, 3], [1, 5]]) {
+    helper.sent.length = 0;
+    await helper.socketNotificationReceived("IMMICH_TILES_REGISTER", { clientId: "display-1", instance });
+    assert.equal(images(helper).length, count);
+  }
 });
 
 test("keeps trying when Immich is down, and says why", async (t) => {

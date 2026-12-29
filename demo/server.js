@@ -44,8 +44,10 @@ async function main() {
       let body = "";
       req.on("data", (chunk) => { body += chunk; });
       req.on("end", () => {
-        const { notification, payload } = JSON.parse(body);
+        const { notification, payload, config } = JSON.parse(body);
         res.end();
+        // The helper reads config.js on the server. Here the address bar is it.
+        global.config = { modules: [{ module: helper.name, config }] };
         helper.socketNotificationReceived(notification, payload);
       });
       return;

@@ -86,7 +86,12 @@ class ImmichClient {
       });
       if (res.ok) return await res.json();
     } catch (e) {
-      const reason = e.name === "TimeoutError" ? `no answer within ${this.timeout} ms` : (e.cause && (e.cause.code || e.cause.message)) || e.message;
+      // Not e.message: for a malformed key or address, Node quotes it there,
+      // and this text ends up on the screen.
+      let reason = "`url` or `apiKey` is malformed";
+      if (e.name === "TimeoutError") reason = `no answer within ${this.timeout} ms`;
+      else if (e instanceof SyntaxError) reason = "the answer isn't JSON; is `url` an Immich server?";
+      else if (e.cause) reason = e.cause.code || "connection failed";
       throw new Error(`Can't reach Immich (${method} ${path}): ${reason}`, { cause: e });
     }
     let detail = "";

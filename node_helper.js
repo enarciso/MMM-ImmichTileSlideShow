@@ -4,7 +4,7 @@
  * registers, and sends it to that display.
  *
  * Messages from the browser:
- *   IMMICH_TILES_REGISTER  { clientId, config, refresh }
+ *   IMMICH_TILES_REGISTER  { clientId, instance, refresh }
  * Messages to the browser (all carry the clientId they are meant for, because
  * MagicMirror broadcasts to every open display and every module instance):
  *   IMMICH_TILES_DATA      { images, error }     replaces what is shown
@@ -14,9 +14,12 @@
 
 const NodeHelper = require("node_helper");
 const Log = require("logger");
+const { normalize } = require("./configSchema.js");
 const { ImmichClient, registerMediaRoutes } = require("./immichApi.js");
 
 const LOG_PREFIX = "MMM-ImmichTileSlideShow :: helper :: ";
+// Strict, because it is sent back; see socketNotificationReceived().
+const CLIENT_ID_RE = /^display-[a-z0-9]{1,8}$/;
 
 /**
  * @typedef {Object} TileImage
@@ -49,22 +52,21 @@ module.exports = NodeHelper.create({
   },
 
   socketNotificationReceived(notification, payload) {
-    if (notification !== "IMMICH_TILES_REGISTER" || !payload || !payload.config) return;
-    // The frontend sends a config already normalized by configSchema.js.
-    const { clientId, config, refresh } = payload;
+    if (notification !== "IMMICH_TILES_REGISTER" || !payload) return;
+    // Any device that can open the mirror can send this, and MagicMirror fills
+    // in **SECRET_...** placeholders before it gets here. So take no settings
+    // from it, and send nothing back that could turn out to be a secret.
+    const { clientId, instance, refresh } = payload;
+    if (typeof clientId !== "string" || !CLIENT_ID_RE.test(clientId) || !Number.isInteger(instance)) return;
+    const config = configuredInstance(this.name, instance);
+    if (!config) return;
+
     const previous = this.jobs.get(clientId);
     if (previous) clearTimeout(previous.timer);
-
     const server = activeImmich(config);
     if (!server) {
       this.jobs.delete(clientId);
       this.sendSocketNotification("IMMICH_TILES_DATA", { clientId, images: [], error: "Add `immich: { url, apiKey }` to the module config." });
-      return;
-    }
-    if (!isConfiguredServer(this.name, server.url)) {
-      // Any device that can open the mirror can send this message. Without
-      // this check it could point the API key at a server of its choosing.
-      Log.error(`${LOG_PREFIX}ignored a request for an Immich server that isn't in config.js`);
       return;
     }
     const job = { clientId, config, server, refresh: refresh === true, attempt: 0, timer: null };
@@ -97,19 +99,24 @@ module.exports = NodeHelper.create({
 
 /** The selected Immich server from a normalized config, or null when unusable. */
 function activeImmich(config) {
-  const list = Array.isArray(config.immich) ? config.immich : [];
-  const entry = list[config.activeImmich] || list[0];
+  const entry = config.immich[config.activeImmich];
   return entry && entry.url && entry.apiKey ? entry : null;
 }
 
-/** True when `url` is one that config.js gives this module. */
-function isConfiguredServer(moduleName, url) {
-  const modules = global.config && global.config.modules;
-  if (!Array.isArray(modules)) return true; // not running inside MagicMirror
-  return modules
-    .filter((m) => m.module === moduleName && m.config && m.config.immich)
-    .flatMap((m) => m.config.immich)
-    .some((entry) => entry && entry.url === url);
+/**
+ * The settings config.js has for the nth copy of this module, normalized.
+ * Null when there is no such copy, or its config is one the frontend rejects.
+ */
+function configuredInstance(moduleName, instance) {
+  const modules = (global.config && global.config.modules) || [];
+  const isOurs = (m) => m.module && m.module.split("/").pop() === moduleName && m.disabled !== true;
+  const entry = modules.filter(isOurs)[instance];
+  if (!entry) return null;
+  try {
+    return normalize(entry.config);
+  } catch {
+    return null;
+  }
 }
 
 /** Fetch what the config asks for and hand it to `send`. */

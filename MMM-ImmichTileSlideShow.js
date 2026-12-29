@@ -8,6 +8,10 @@
 
 /* global MMMITSSConfig */
 
+// Copies of this module on the page. They start in the order config.js lists
+// them, which is how the helper finds the settings of each.
+let instanceCount = 0;
+
 /**
  * @typedef {Object} TileImage
  * @property {string} src - Media URL (image or video via module/Immich proxy)
@@ -104,6 +108,7 @@ Module.register("MMM-ImmichTileSlideShow", {
    * Module start lifecycle hook
    */
   start() {
+    this._instance = instanceCount++;
     // Resolve the v2 config into its canonical shape. A v1 config throws here
     // with per-key migration guidance rather than silently rendering wrong.
     try {
@@ -138,7 +143,7 @@ Module.register("MMM-ImmichTileSlideShow", {
     this._fitPlan = null;
     // MagicMirror broadcasts helper messages to every open display and every
     // instance of the module. This tells ours apart.
-    this._clientId = `${this.identifier}-${Math.random().toString(36).slice(2, 10)}`;
+    this._clientId = `display-${Math.random().toString(36).slice(2, 10)}`;
 
     this.log("started with config", { ...this.cfg, immich: undefined });
 
@@ -162,14 +167,15 @@ Module.register("MMM-ImmichTileSlideShow", {
 
   /**
    * Ask the helper to load photos; it answers with IMMICH_TILES_DATA, or with
-   * IMMICH_TILES_REFRESH when only checking for changes. The config is already
-   * normalized, so both sides agree on it.
+   * IMMICH_TILES_REFRESH when only checking for changes. The helper reads the
+   * settings from config.js itself; it only needs to know which copy of the
+   * module is asking.
    * @param {boolean} refresh
    */
   _register(refresh) {
     this.sendSocketNotification("IMMICH_TILES_REGISTER", {
       clientId: this._clientId,
-      config: this.cfg,
+      instance: this._instance,
       refresh: refresh && this.images.length > 0
     });
   },

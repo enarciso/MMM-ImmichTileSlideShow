@@ -9,7 +9,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - The image and video routes accept only asset IDs. Before, a crafted address let any device that could
   open the mirror read from Immich's API with the module's key, for example the list of albums.
   **Please update.**
-- A display can no longer make the helper contact a server that isn't in `config.js`.
+- The helper takes its settings from `config.js` on the server, not from the browser. A device on the
+  network could otherwise point it at another server, or make it reveal a key kept in `config.env`.
 - Cookies and other headers from Immich are no longer passed on to the browser.
 - Removed `axios` and `http-proxy-middleware`, along with the known vulnerabilities in their
   dependencies. The module now has no npm dependencies.

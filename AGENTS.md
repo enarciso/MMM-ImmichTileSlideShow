@@ -30,7 +30,10 @@ npm run demo    # the real module with a fake Immich, on http://localhost:8099
 - **The media routes are open to the whole network and use the API key.** Accept only a UUID, and
   forward only the headers on the list. Never let anything from a request become part of an Immich URL
   unchecked.
-- **Never log or send the API key.** `config.js` holds it, so don't log whole configs either.
+- **Nothing a browser sends can be trusted, and it may contain secrets.** MagicMirror² fills in
+  `**SECRET_...**` placeholders in messages to the helper. The helper takes only the display's ID and
+  the number of the module copy from them, checks both, and reads the settings from `config.js` itself.
+- **Never log or send the API key.** `config.js` holds it, so don't log whole configs either. Node quotes malformed keys and addresses in its own error messages, so don't pass those on.
 - **Config changes must not break existing setups.** Keep accepting retired options. New ones need a
   default in `configSchema.js`, a row in the README and a line in `CHANGELOG.md`.
 - **Immich's API changes between versions.** Put version checks in `immichApi.js` only, based on
